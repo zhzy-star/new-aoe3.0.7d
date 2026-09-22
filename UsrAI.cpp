@@ -137,6 +137,15 @@ double find_distance(int x1, int y1, int x2, int y2){
 int count_building(int type){
     int count = 0;
     for (tagBuilding& building : info.buildings){
+        if (building.Type == type && building.Percent >= 100){
+            count++;
+        }
+    }
+    return count;
+}
+int count_building2(int type){
+    int count = 0;
+    for (tagBuilding& building : info.buildings){
         if (building.Type == type){
             count++;
         }
@@ -165,24 +174,51 @@ int find_object(int x, int y, int type, int flag){
     return aim_SN;
 }
 
+// 农民对齐函数
+void refreshOneList(std::vector<tagFarmer>& list){
+    for (auto it = list.begin(); it != list.end(); ){
+        auto current = std::find_if(info.farmers.begin(), info.farmers.end(),
+            [&](const tagFarmer& farmer){ return farmer.SN == it->SN; });
+        if (current == info.farmers.end()){
+            it = list.erase(it);
+        } else {
+            *it = *current;
+            ++it;
+        }
+    }
+}
+
+void refreshFarmerList(){
+    // 1. 更新各列表
+    refreshOneList(idleFarmer);
+    refreshOneList(huntFarmer);
+    refreshOneList(collectFarmer);
+    refreshOneList(cutFarmer);
+    refreshOneList(stoneFarmer);
+    refreshOneList(goldFarmer);
+    refreshOneList(buildFarmer);
+
+    // 2. 把新出现、不在任何列表里的农民加入 idleFarmer
+    for (tagFarmer& farmer : info.farmers){
+        bool found = false;
+        std::vector<std::vector<tagFarmer>*> lists = {
+            &idleFarmer, &huntFarmer, &collectFarmer,
+            &cutFarmer, &stoneFarmer, &goldFarmer, &buildFarmer
+        };
+        for (auto* v : lists){
+            for (auto& f : *v){
+                if (f.SN == farmer.SN){ found = true; break; }
+            }
+            if (found) break;
+        }
+        if (!found){
+            idleFarmer.push_back(farmer);
+        }
+    }
+}
+
 // 农民动作函数
-//void collect_fruit(int num){
-//    int farmer_num = collectFarmer.size();
-//    if (farmer_num < num){
-//        if (!idleFarmer.empty()){
-//            for (idleFarmer& farmer : info.farmers){
-//                collectFarmer.push_back(farmer);
-//                idleFarmer.pop_back();
-//            }
-//        }
-//    }
-//    if (!collectFarmer.empty()){
-//        for (collectFarmer& farmer : info.farmers){
-//            ai.HumanAction(farmer.SN, find_object(farmer.BlockDR, farmer.BlockUR, RESOURCE_BUSH, 1));
-//            break;
-//        }
-//    }
-//}
+
 enum huntState{
     HUNT_IDLE,
     HUNT_MOVING,
@@ -191,7 +227,11 @@ enum huntState{
     HUNT_DONE
 };
 huntState hunt_state = HUNT_IDLE;
+int hunt_target_sn = 0;
 void hunt_gazelle(int num){
+    if (num <= 0){
+        return;
+    }
     // 扫描羚羊
     int gazelle_flag = 0;
     int gazelle_alive_flag = 0;
@@ -203,8 +243,8 @@ void hunt_gazelle(int num){
             gazelle = &resource;
             if (resource.Blood > 0){
                 gazelle_alive_flag = 1;
+                break;
             }
-            break;
         }
     }
 
@@ -231,7 +271,6 @@ void hunt_gazelle(int num){
     if (huntFarmer.empty()) return;
 
     // 有限状态机检测
-    int dd;
     switch (hunt_state) {
     case HUNT_IDLE:{ // 空闲状态，等待人齐
         if ((int)huntFarmer.size() >= 2){
@@ -239,35 +278,32 @@ void hunt_gazelle(int num){
             ai.DebugText("HUNT_MOVING");
             for (tagFarmer& farmer : huntFarmer){
                 if (farmer.NowState != HUMAN_STATE_WALKING){
-                    ai.HumanMove(farmer.SN, gazelle->DR + 30, gazelle->UR + 30);
+                    ai.HumanMove(farmer.SN, gazelle->DR, gazelle->UR);
                 }
             }
         } // 人齐之后下一个状态
         return;
     }
     case HUNT_MOVING:{ // 移动状态，等待到达
+        int count = 0;
         for (tagFarmer& farmer : huntFarmer){
             int dx = farmer.BlockDR - gazelle->BlockDR;
             int dy = farmer.BlockUR - gazelle->BlockUR;
-            if (dx*dx + dy*dy > 6){
-                ai.DebugText(QString::number(dx*dx + dy*dy));
-                return;
-            }
-            if (farmer.NowState == HUMAN_STATE_WALKING){
-                return;
+            if (dx*dx + dy*dy < 30){
+                count++;
             }
         } // 人停下来了且距离到位进入下一个状态
-        hunt_state = HUNT_READY;
-        ai.DebugText("HUNT_READY");
+        if (count >= 2){
+            hunt_state = HUNT_READY;
+            ai.DebugText("HUNT_READY");
+        }
         return;
     }
     case HUNT_READY:{ // 准备就绪，开始屠杀
-        dd = find_object(huntFarmer.front().BlockDR, huntFarmer.front().BlockUR, RESOURCE_GAZELLE, 0);
-        if (dd != -1){
+        hunt_target_sn = find_object(huntFarmer.front().BlockDR, huntFarmer.front().BlockUR, RESOURCE_GAZELLE, 0);
+        if (hunt_target_sn != -1){
             for (tagFarmer& farmer : huntFarmer){      // 注意：遍历 huntFarmer
-                if (farmer.NowState == HUMAN_STATE_IDLE){
-                    ai.HumanAction(farmer.SN, dd);
-                }
+                ai.HumanAction(farmer.SN, hunt_target_sn);
             }
         }
         hunt_state = HUNT_ATTACKING;
@@ -281,9 +317,9 @@ void hunt_gazelle(int num){
             return;
         } // 当全部杀掉时，建仓库采集
         int aim_blood = 0;
-        if (dd != -1){
+        if (hunt_target_sn != -1){
             for (tagResource& resource : info.resources){
-                if (resource.SN == dd){
+                if (resource.SN == hunt_target_sn){
                     aim_blood = resource.Blood;
                     break;
                 }
@@ -306,37 +342,75 @@ void hunt_gazelle(int num){
         if (stock_num < 2){
             int stock_x = 0, stock_y = 0;
             int gazelle_x = gazelle->BlockDR, gazelle_y = gazelle->BlockUR;
-            if (find_land(gazelle_x, gazelle_y, stock_x, stock_y, 3)){
-                // 第一个猎手去建仓库（注意传 SN）
-                ai.HumanBuild(huntFarmer.back().SN, BUILDING_STOCK, stock_x, stock_y);
-                buildFarmer.push_back(huntFarmer.back());
-                huntFarmer.pop_back();
-
-                // 第二个猎手去刚建的仓库干活（如果有第二个人）
-                if (huntFarmer.size() >= 1){
-                    for (tagBuilding& building : info.buildings){
-                        if (building.Type == BUILDING_STOCK && building.Percent < 100){
-                            ai.HumanAction(huntFarmer.back().SN, building.SN);  // 注意 .SN
-                            buildFarmer.push_back(huntFarmer.back());
-                            huntFarmer.pop_back();
-                            break;
-                        }
+            if (count_building2(BUILDING_STOCK) < 2){
+                if (find_land(gazelle_x, gazelle_y, stock_x, stock_y, 3) && info.Wood >= BUILD_STOCK_WOOD){
+                    // 第一个猎手去建仓库（注意传 SN）
+                    ai.HumanBuild(huntFarmer.back().SN, BUILDING_STOCK, stock_x, stock_y);
+                    buildFarmer.push_back(huntFarmer.back());
+                    huntFarmer.pop_back();
+                }
+            }
+            // 第二个猎手去刚建的仓库干活（如果有第二个人）
+            if (huntFarmer.size() >= 1 && buildFarmer.size() < 3){
+                for (tagBuilding& building : info.buildings){
+                    if (building.Type == BUILDING_STOCK && building.Percent < 100){
+                        ai.HumanAction(huntFarmer.back().SN, building.SN);  // 注意 .SN
+                        buildFarmer.push_back(huntFarmer.back());
+                        huntFarmer.pop_back();
+                        break;
                     }
                 }
             }
         }
+        if (stock_num == 2){
+            while (buildFarmer.size() > 1){
+                idleFarmer.push_back(buildFarmer.back());
+                buildFarmer.pop_back();
+            }
+        }
         for (tagFarmer& farmer : huntFarmer){
-            ai.HumanAction(farmer.SN, find_object(farmer.BlockDR, farmer.BlockUR, RESOURCE_GAZELLE, 0));
+            if (farmer.NowState == HUMAN_STATE_IDLE){
+                ai.HumanAction(farmer.SN, find_object(farmer.BlockDR, farmer.BlockUR, RESOURCE_GAZELLE, 1));
+            }
         }
         return;
     }
     }
 }
-
+void collect_fruit(int num){
+    int farmer_num = collectFarmer.size();
+    while ((int)collectFarmer.size() < num && !idleFarmer.empty()){
+        collectFarmer.push_back(idleFarmer.back());
+        idleFarmer.pop_back();
+    }
+    while ((int)collectFarmer.size() > num && !collectFarmer.empty()){
+        idleFarmer.push_back(collectFarmer.back());
+        collectFarmer.pop_back();
+    }
+    if (!collectFarmer.empty()){
+        for (tagFarmer& farmer : collectFarmer){
+            if (farmer.NowState == HUMAN_STATE_IDLE){
+                ai.HumanAction(farmer.SN, find_object(farmer.BlockDR, farmer.BlockUR, RESOURCE_BUSH, 1));
+                break;
+            }
+        }
+    }
+}
 void cut_tree(int num){
+    if (num <= 0){
+        return;
+    }
     int farmer_num = cutFarmer.size();
-    if (farmer_num < num){
-        for (tagFarmer& farmer : info.farmers){
+    while ((int)cutFarmer.size() < num && !idleFarmer.empty()){
+        cutFarmer.push_back(idleFarmer.back());
+        idleFarmer.pop_back();
+    }
+    while ((int)cutFarmer.size() > num && !cutFarmer.empty()){
+        idleFarmer.push_back(cutFarmer.back());
+        cutFarmer.pop_back();
+    }
+    if (!cutFarmer.empty()){
+        for (tagFarmer& farmer : cutFarmer){
             if (farmer.NowState == HUMAN_STATE_IDLE){
                 ai.HumanAction(farmer.SN, find_object(farmer.BlockDR, farmer.BlockUR, RESOURCE_TREE, 1));
                 break;
@@ -345,34 +419,60 @@ void cut_tree(int num){
     }
 }
 void dig_stone(int num){
+    if (num <= 0){
+        return;
+    }
     int farmer_num = stoneFarmer.size();
-    if (farmer_num < num){
-        for (tagFarmer& farmer : info.farmers){
+    while ((int)stoneFarmer.size() < num && !idleFarmer.empty()){
+        stoneFarmer.push_back(idleFarmer.back());
+        idleFarmer.pop_back();
+    }
+    while ((int)stoneFarmer.size() > num && !stoneFarmer.empty()){
+        idleFarmer.push_back(stoneFarmer.back());
+        stoneFarmer.pop_back();
+    }
+    if (!stoneFarmer.empty()){
+        for (tagFarmer& farmer : stoneFarmer){
             if (farmer.NowState == HUMAN_STATE_IDLE){
-                ai.HumanAction(farmer.SN, find_object(farmer.BlockDR, farmer.BlockUR, RESOURCE_STONE,1));
+                ai.HumanAction(farmer.SN, find_object(farmer.BlockDR, farmer.BlockUR, RESOURCE_STONE, 1));
                 break;
             }
         }
     }
 }
 void dig_gold(int num){
+    if (num <= 0){
+        return;
+    }
     int farmer_num = goldFarmer.size();
-    if (farmer_num < num){
-        for (tagFarmer& farmer : info.farmers){
+    while ((int)goldFarmer.size() < num && !idleFarmer.empty()){
+        goldFarmer.push_back(idleFarmer.back());
+        idleFarmer.pop_back();
+    }
+    while ((int)goldFarmer.size() > num && !goldFarmer.empty()){
+        idleFarmer.push_back(goldFarmer.back());
+        goldFarmer.pop_back();
+    }
+    if (!goldFarmer.empty()){
+        for (tagFarmer& farmer : goldFarmer){
             if (farmer.NowState == HUMAN_STATE_IDLE){
-                ai.HumanAction(farmer.SN, find_object(farmer.BlockDR, farmer.BlockUR, RESOURCE_STONE,1));
+                ai.HumanAction(farmer.SN, find_object(farmer.BlockDR, farmer.BlockUR, RESOURCE_GOLD, 1));
                 break;
             }
         }
     }
 }
 void build(int type, int aim_x, int aim_y, int k, int num){
-    int building_num = count_building(type);
+    int building_num = count_building2(type);
     if (building_num >= num){
         return;
     }
     int x=0, y=0;
-    for (tagFarmer& farmer : info.farmers){
+    if (buildFarmer.size() < 1 && !idleFarmer.empty()){
+        buildFarmer.push_back(idleFarmer.back());
+        idleFarmer.pop_back();
+    }
+    for (tagFarmer& farmer : buildFarmer){
         if (farmer.NowState == HUMAN_STATE_IDLE){
             if (find_land(aim_x, aim_y, x, y, k)){
                 ai.HumanBuild(farmer.SN, type, x, y);
@@ -390,42 +490,42 @@ void dodge(){}
 void technology_advance(){}
 
 // 阶段管理函数
-//void manage(){
-//    if (now_stage == first){
-//        // 开局4个浆果，3个砍树，1个修房子
-//        // 先修两个房子，房子修好之后6个浆果
-//        // 剩下的人打猎
-//        int k = min(int(info.Human_Num) - 4, 6);
-//        collect_fruit(k);
-//        cut_tree(3);
-//        build(BUILDING_HOME, center_x, center_y, 2, 4);
-//        if (info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
-//            for (tagBuilding& building : info.buildings){
-//                if (building.Type == BUILDING_CENTER && building.ProjectPercent <= 0){
-//                    ai.BuildingAction(building.SN, BUILDING_CENTER_CREATEFARMER);
-//                }
-//            }
-//        }
-//        if (int(info.Human_Num) > 10){
-//            hunt_gazelle(info.Human_Num - 9);
-//        }
-//        explore();
-//    }
-//}
-
-int flagg = 0;
+void manage(){
+    if (now_stage == first){
+        // 开局4个浆果，3个砍树，1个修房子
+        // 先修两个房子，房子修好之后6个浆果
+        // 剩下的人打猎
+        int k = min(int(info.Human_Num - 1) - 4, 6);
+        if (k < 0){
+            k = 0;
+        }
+        collect_fruit(k);
+        cut_tree(3);
+        build(BUILDING_HOME, center_x, center_y, 2, 4);
+        if (info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
+            for (tagBuilding& building : info.buildings){
+                if (building.Type == BUILDING_CENTER && (building.ProjectPercent <= 0 || building.ProjectPercent == 100)){
+                    ai.BuildingAction(building.SN, BUILDING_CENTER_CREATEFARMER);
+                    if (building.ProjectPercent == 0){
+                        ai.DebugText("当前人口" + QString::number(info.Human_Num));
+                    }
+                    break;
+                }
+            }
+        }
+        if (int(info.Human_Num - 1) > 10){
+            hunt_gazelle(info.Human_Num - 11);
+        }
+        explore();
+    }
+}
 
 void UsrAI::processData()
 {
     //DebugText(QString::number(center_x) + "," + QString::number(center_y));
     info = getInfo();
     mmap();
-    if (flagg == 0){
-        for (tagFarmer& farmer : info.farmers){
-            idleFarmer.push_back(farmer);
-        }
-        flagg = 1;
-    }
+    refreshFarmerList();
+    manage();
 
-    hunt_gazelle(2);
 }
