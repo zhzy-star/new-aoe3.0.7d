@@ -728,5 +728,6 @@ void UsrAI::processData()
     mmap();
     refreshFarmerList();
     manage();
+    ai.CommitInstruction();
 
 }
