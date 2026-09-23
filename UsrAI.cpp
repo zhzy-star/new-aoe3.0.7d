@@ -232,6 +232,7 @@ enum huntState{
 };
 huntState hunt_state = HUNT_IDLE;
 int hunt_target_sn = 0;
+int hunt_final = 0;
 void hunt_gazelle(int num){
     if (num <= 0){
         return;
@@ -244,6 +245,7 @@ void hunt_gazelle(int num){
     for (tagResource& resource : info.resources){
         if (resource.Type == RESOURCE_GAZELLE){
             gazelle_flag = 1;
+            hunt_final = 0;
             gazelle = &resource;
             if (resource.Blood > 0){
                 gazelle_alive_flag = 1;
@@ -251,11 +253,16 @@ void hunt_gazelle(int num){
             }
         }
     }
-
-    // 没有羚羊 -> 猎手全部退回空闲
+    // 没有羚羊 -> 猎手全部退回空闲, 归还资源
+    static int stock_SN = center_SN;
     if (gazelle_flag == 0){
+        if (!hunt_final){
+            hunt_final = 1;
+            ai.DebugText("羚羊已经清空");
+        }
         if (!huntFarmer.empty()){
             for (tagFarmer& farmer : huntFarmer){   // 注意：遍历 huntFarmer
+                ai.HumanAction(farmer.SN, stock_SN);
                 idleFarmer.push_back(farmer);
             }
             huntFarmer.clear();
@@ -358,6 +365,7 @@ void hunt_gazelle(int num){
             if (huntFarmer.size() >= 1 && buildFarmer.size() < 3){
                 for (tagBuilding& building : info.buildings){
                     if (building.Type == BUILDING_STOCK && building.Percent < 100){
+                        stock_SN = building.SN;
                         ai.HumanAction(huntFarmer.back().SN, building.SN);  // 注意 .SN
                         buildFarmer.push_back(huntFarmer.back());
                         huntFarmer.pop_back();
@@ -381,12 +389,14 @@ void hunt_gazelle(int num){
     }
     }
 }
+int collect_final = 0;
 void collect_fruit(int num){
     // 检查是否有浆果，如果没有，回收资源到谷仓
     int fruit_flag = 0;
     for (tagResource& resource : info.resources){
         if (resource.Type == RESOURCE_BUSH){
             fruit_flag = 1;
+            collect_final = 0;
         }
     }
     int granary_SN = center_SN;
@@ -396,6 +406,10 @@ void collect_fruit(int num){
         }
     }
     if (!fruit_flag){
+        if (!collect_final){
+            ai.DebugText("浆果收集完毕");
+            collect_final = 1;
+        }
         if (!collectFarmer.empty()){
             for (tagFarmer& farmer : collectFarmer){
                 ai.HumanAction(farmer.SN, granary_SN);
@@ -574,14 +588,14 @@ void explore(){
        if (fabs(tx - explore_last_x) < 0.01 && fabs(ty - explore_last_y) < 0.01){
            // 目标没变，但祭司可能已经停了（被打断等），补一次指令
            if (flamen->NowState == HUMAN_STATE_IDLE){
-               ai.HumanMove(flamen->SN, tx, ty);
+               ai.HumanMove(flamen->SN, tx* 35.5, ty* 35.5);
            }
            return;
        }
 
        // 5. 下发新目标
        ai.DebugText("祭司大人要走到 " + QString::number(tx) + "," + QString::number(ty));
-       ai.HumanMove(flamen->SN, tx, ty);
+       ai.HumanMove(flamen->SN, tx* 35.5, ty* 35.5);
        explore_last_x = tx;
        explore_last_y = ty;
 
@@ -605,8 +619,8 @@ void dodge(){
     }  // 没有箭塔就别乱跑，或者直接躲回 center
 
     // 2. 目标点用格子坐标，safe 保证 0~99
-    double target_x = safe(base_x);
-    double target_y = safe(base_y);
+    double target_x = safe(base_x * 35.5);
+    double target_y = safe(base_y * 35.5);
 
     for (tagArmy& army : info.armies){
         if (army.Sort == ARMY_FLAMEN){
@@ -647,7 +661,8 @@ void manage(){
         }
         build(BUILDING_HOME, center_x, center_y, 2, 4);
         // 造人计划：农民数量在20以内
-        if (int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size()) < 20 && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
+        //int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size()) < 20
+        if (info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
             for (tagBuilding& building : info.buildings){
                 if (building.Type == BUILDING_CENTER && (building.ProjectPercent <= 0 || building.ProjectPercent == 100)){
                     ai.BuildingAction(building.SN, BUILDING_CENTER_CREATEFARMER);
@@ -662,9 +677,13 @@ void manage(){
             hunt_gazelle(info.Human_Num - 11);
         }
         // 猎物收割结束，一部分去砍树，一部分去采石
-        if (int(info.Human_Num) >= 16 && huntFarmer.empty()){
+        if (hunt_final){
             cut_tree(6);
-            dig_stone(3)
+            dig_stone(3);
+        }
+        // 浆果收集结束，全部开垦农场
+        if (collect_final){
+            farm();
         }
         // 祭司先探路，再狗在箭塔下
         if (count_building(BUILDING_HOME) < 4){
