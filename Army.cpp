@@ -166,8 +166,6 @@ void Army::nextframe()
         setNowRes();
     }
 
-    if(playerRepresent != 0 && timer_Visible>0) time_BeVisible();
-
     updateImageXYByNowRes();
     
 }
@@ -763,7 +761,7 @@ void Army::setAttribute()
     case AT_STONE_THROWER://投石车
         upgradable = false;
         dependBuildNum = BUILDING_SIEGE;
-        armyClass = ARMY_INFANTRY;
+        armyClass = ARMY_SIEGE;
         attackType = ATTACKTYPE_SHOOT;
 
         MaxBlood = BLOOD_STONE_THROWER;
