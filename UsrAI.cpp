@@ -12,9 +12,9 @@ ins UsrIns;
 
 tagInfo info;
 int my_map[100][100];
-int center_x, center_y = 0;
-enum stage{first,second,third};
-stage now_stage = first;
+int center_x, center_y = 0, center_SN;
+enum stage{STAGE_FIRST, STAGE_SECOND, STAGE_THIRD};
+stage now_stage = STAGE_FIRST;
 
 std::vector<tagFarmer>idleFarmer;
 std::vector<tagFarmer>collectFarmer;
@@ -34,6 +34,7 @@ void mmap(){
         if (building.Type == BUILDING_CENTER){
             center_x = building.BlockDR;
             center_y = building.BlockUR;
+            center_SN = building.SN;
         }
         int k;
         switch (building.Type) {
@@ -62,6 +63,11 @@ void mmap(){
 
 // 安全函数--用于不越界
 int safe(int x) {
+    if (x >= 100) return 99;
+    if (x < 0)    return 0;
+    return x;
+}
+double safe(double x) {
     if (x >= 100) return 99;
     if (x < 0)    return 0;
     return x;
@@ -187,7 +193,6 @@ void refreshOneList(std::vector<tagFarmer>& list){
         }
     }
 }
-
 void refreshFarmerList(){
     // 1. 更新各列表
     refreshOneList(idleFarmer);
@@ -218,7 +223,6 @@ void refreshFarmerList(){
 }
 
 // 农民动作函数
-
 enum huntState{
     HUNT_IDLE,
     HUNT_MOVING,
@@ -378,6 +382,29 @@ void hunt_gazelle(int num){
     }
 }
 void collect_fruit(int num){
+    // 检查是否有浆果，如果没有，回收资源到谷仓
+    int fruit_flag = 0;
+    for (tagResource& resource : info.resources){
+        if (resource.Type == RESOURCE_BUSH){
+            fruit_flag = 1;
+        }
+    }
+    int granary_SN = center_SN;
+    for (tagBuilding& building : info.buildings){
+        if (building.Type == BUILDING_GRANARY){
+             granary_SN = building.SN;
+        }
+    }
+    if (!fruit_flag){
+        if (!collectFarmer.empty()){
+            for (tagFarmer& farmer : collectFarmer){
+                ai.HumanAction(farmer.SN, granary_SN);
+                idleFarmer.push_back(farmer);
+            }
+            collectFarmer.clear();
+        }
+        return;
+    }
     int farmer_num = collectFarmer.size();
     while ((int)collectFarmer.size() < num && !idleFarmer.empty()){
         collectFarmer.push_back(idleFarmer.back());
@@ -482,16 +509,129 @@ void build(int type, int aim_x, int aim_y, int k, int num){
     }
 }
 void farm(){}
-void explore(){}
+
 
 // 防御函数
-void defend(){}
-void dodge(){}
+void defend(){
+    tagArmy* enemy_army = nullptr;
+    for (tagArmy& army : info.enemy_armies) {
+        enemy_army = &army;
+        break;
+    }// 如果有敌军，再找我军
+    if (enemy_army != nullptr && info.enemy_armies.size()) {
+        for (tagArmy& army : info.armies) {
+            if (army.NowState != HUMAN_STATE_ATTACKING) {
+                ai.HumanAction(army.SN, enemy_army->SN);
+            }
+        }
+        for (tagBuilding& building : info.buildings){
+            if (building.Type == BUILDING_ARROWTOWER){
+                ai.BuildingAction(building.SN, enemy_army->SN);
+            }
+        }
+    }
+}
+
+// ===== 祭司探路状态 =====
+static int explore_index = 0;          // 当前巡逻点下标
+static double explore_last_x = -1;     // 上一次下发的目标点
+static double explore_last_y = -1;
+static const double EXPLORE_RADIUS = 3.0;   // 3 个大格
+// 8 个方向的单位向量（含对角）
+static const double DIR8[8][2] = {
+    { 1,  0}, { 1,  1}, { 0,  1}, {-1,  1},
+    {-1,  0}, {-1, -1}, { 0, -1}, { 1, -1}
+};
+// 计算第 idx 个巡逻点（以中心为圆心，半径 R）
+void get_explore_point(int idx, double& px, double& py){
+    px = safe(center_x + DIR8[idx][0] * EXPLORE_RADIUS);
+    py = safe(center_y + DIR8[idx][1] * EXPLORE_RADIUS);
+}
+void explore(){
+    // 1. 找祭司
+       tagArmy* flamen = nullptr;
+       for (tagArmy& army : info.armies){
+           if (army.Sort == ARMY_FLAMEN){
+               flamen = &army;
+               break;
+           }
+       }
+       if (flamen == nullptr) return;   // 还没祭司，直接返回
+
+       // 2. 当前巡逻点
+       double tx, ty;
+       get_explore_point(explore_index, tx, ty);
+
+       // 3. 判断是否到达当前点（用格子坐标算距离）
+       double dist = find_distance(flamen->BlockDR, flamen->BlockUR, tx, ty);
+       if (dist <= 1.5){
+           // 到达 -> 切换到下一个巡逻点
+           explore_index = (explore_index + 1) % 8;
+           get_explore_point(explore_index, tx, ty);
+       }
+
+       // 4. 如果目标点和上次下发的一样，且祭司正在走，就不用重复下令
+       if (fabs(tx - explore_last_x) < 0.01 && fabs(ty - explore_last_y) < 0.01){
+           // 目标没变，但祭司可能已经停了（被打断等），补一次指令
+           if (flamen->NowState == HUMAN_STATE_IDLE){
+               ai.HumanMove(flamen->SN, tx, ty);
+           }
+           return;
+       }
+
+       // 5. 下发新目标
+       ai.DebugText("祭司大人要走到 " + QString::number(tx) + "," + QString::number(ty));
+       ai.HumanMove(flamen->SN, tx, ty);
+       explore_last_x = tx;
+       explore_last_y = ty;
+
+}
+// 祭司逃跑策略
+void dodge(){
+    // 1. 找到最近的箭塔（或己方中心）作为躲避参照
+    double base_x = center_x, base_y = center_y;  // 默认躲回主城
+    bool found = false;
+    for (tagBuilding& building : info.buildings){
+        if (building.Type == BUILDING_ARROWTOWER){
+            base_x = building.BlockDR;
+            base_y = building.BlockUR;
+            found = true;
+            break;
+        }
+    }
+    if (!found){
+        ai.DebugText("没有箭塔我跑什么跑");
+        return;
+    }  // 没有箭塔就别乱跑，或者直接躲回 center
+
+    // 2. 目标点用格子坐标，safe 保证 0~99
+    double target_x = safe(base_x);
+    double target_y = safe(base_y);
+
+    for (tagArmy& army : info.armies){
+        if (army.Sort == ARMY_FLAMEN){
+            // 距离目标还远才移动，避免每帧重复下令
+            if (find_distance(army.BlockDR, army.BlockUR, target_x, target_y) > 2.0){
+                ai.HumanMove(army.SN, target_x, target_y);
+            }
+            break;
+        }
+    }
+}
 void technology_advance(){}
 
 // 阶段管理函数
 void manage(){
-    if (now_stage == first){
+    if (now_stage == STAGE_FIRST){
+        // 时代升级在所有事情优先级之前
+        for (tagBuilding& building : info.buildings){
+            if (building.Type == BUILDING_CENTER){
+                if (info.civilizationStage == CIVILIZATION_TOOLAGE && info.Meat >= 800 && building.Percent >= 100) {
+                    ai.BuildingAction(building.SN, BUILDING_CENTER_UPGRADE);
+                    break;
+                }
+            }
+        }
         // 开局4个浆果，3个砍树，1个修房子
         // 先修两个房子，房子修好之后6个浆果
         // 剩下的人打猎
@@ -500,9 +640,14 @@ void manage(){
             k = 0;
         }
         collect_fruit(k);
-        cut_tree(3);
+        if (int(info.Human_Num) == 12){
+            cut_tree(4);
+        }else{
+            cut_tree(3);
+        }
         build(BUILDING_HOME, center_x, center_y, 2, 4);
-        if (info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
+        // 造人计划：农民数量在20以内
+        if (int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size()) < 20 && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
             for (tagBuilding& building : info.buildings){
                 if (building.Type == BUILDING_CENTER && (building.ProjectPercent <= 0 || building.ProjectPercent == 100)){
                     ai.BuildingAction(building.SN, BUILDING_CENTER_CREATEFARMER);
@@ -513,10 +658,47 @@ void manage(){
                 }
             }
         }
-        if (int(info.Human_Num - 1) > 10){
+        if (int(info.Human_Num - 1) > 11){
             hunt_gazelle(info.Human_Num - 11);
         }
-        explore();
+        // 猎物收割结束，一部分去砍树，一部分去采石
+        if (int(info.Human_Num) >= 16 && huntFarmer.empty()){
+            cut_tree(6);
+            dig_stone(3)
+        }
+        // 祭司先探路，再狗在箭塔下
+        if (count_building(BUILDING_HOME) < 4){
+            explore();
+        } else {
+            dodge();
+        }
+        //时刻防御准备
+        defend();
+        // 仓库建好建市场、升级伐木、在仓库附近继续建房子
+        int market_x, markex_y;
+        if (count_building(BUILDING_STOCK) == 2 && info.Wood >= BUILD_MARKET_WOOD && count_building2(BUILDING_MARKET) < 1){
+            build(BUILDING_MARKET, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1);
+        }
+        if (count_building(BUILDING_MARKET) == 1 && info.Wood >= BUILD_MARKET_WOOD && count_building2(BUILDING_ARMYCAMP) < 1){
+            build(BUILDING_ARMYCAMP, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1);
+        }
+        for (tagBuilding& building : info.buildings){
+            if (building.Type == BUILDING_MARKET && building.Percent >= 100 && info.Wood >= BUILDING_MARKET_WOOD_UPGRADE_WOOD && info.Meat >= BUILDING_MARKET_WOOD_UPGRADE_FOOD){
+                market_x = building.BlockDR, markex_y = building.BlockUR;
+                ai.BuildingAction(building.SN, BUILDING_MARKET_WOOD_UPGRADE);
+            }
+        }
+        // 先保证升级的建筑要求，再造房子
+        if (count_building(BUILDING_MARKET) == 1 && count_building(BUILDING_ARMYCAMP) == 1 && info.Wood >= BUILD_HOUSE_WOOD){
+            build(BUILDING_HOME, market_x, markex_y, 2, 12);
+        }
+        // 时代升级--进入下一个阶段
+        if (info.civilizationStage == CIVILIZATION_BRONZEAGE){
+            now_stage = STAGE_SECOND;
+        }
+    }
+    if (now_stage == STAGE_SECOND){
+
     }
 }
 
