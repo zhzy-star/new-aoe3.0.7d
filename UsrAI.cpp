@@ -522,7 +522,45 @@ void build(int type, int aim_x, int aim_y, int k, int num){
         }
     }
 }
-void farm(){}
+int farm_flag[N] = {0};
+void farm(int num){
+    // 农场检测
+    int farm_num = count_building2(BUILDING_FARM);
+    const int N = 1e6 + 10;
+    int farmer_num = collectFarmer.size();
+    while ((int)collectFarmer.size() < num && !idleFarmer.empty()){
+        collectFarmer.push_back(idleFarmer.back());
+        idleFarmer.pop_back();
+    }
+    while ((int)collectFarmer.size() > num && !collectFarmer.empty()){
+        idleFarmer.push_back(collectFarmer.back());
+        collectFarmer.pop_back();
+    }
+    if (!collectFarmer.empty()){
+        if (farm_num < farmer_num){
+            for (int i = collectFarmer.size() - 1; i >= 0; i--){
+                if (collectFarmer[i].NowState == HUMAN_STATE_IDLE && info.Wood >= BUILD_FARM_WOOD){
+                    int farm_x, farm_y;
+                    if (find_land(collectFarmer[i].BlockDR, collectFarmer[i].BlockUR, farm_x, farm_y, 3)){
+                        ai.HumanBuild(collectFarmer[i].SN, BUILDING_FARM, farm_x, farm_y);
+                        break;
+                    }
+                }
+            }
+        }// 农田不够--造田
+        for (int i = 0; i < max(farm_num, 0); i++){
+            if (collectFarmer[i].NowState == HUMAN_STATE_IDLE){
+                for (tagBuilding& building : info.buildings){
+                    if (building.Type == BUILDING_FARM && building.Percent >= 100 && farm_flag[building.SN] != 1){
+                        ai.HumanAction(collectFarmer[i].SN, building.SN);
+                        farm_flag[building.SN] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
 
 
 // 防御函数
@@ -634,7 +672,23 @@ void dodge(){
         }
     }
 }
-void army_prepare(){}
+void army_prepare(){
+    // 保证升级的情况下造兵
+    if (info.Meat > 750 || info.civilizationStage == CIVILIZATION_BRONZEAGE){
+        // 兵种管理
+        for (tagBuilding& building : info.buildings){
+            if (building.Type == BUILDING_ARMYCAMP){
+
+            }
+            if (building.Type == BUILDING_STABLE){
+
+            }
+            if (building.Type == BUILDING_RANGE){
+
+            }
+        }
+    }
+}
 
 
 // 阶段管理函数
@@ -694,15 +748,19 @@ void manage(){
         } else {
             dodge();
         }
-        //时刻防御准备
+        //时刻防御准备, 在保证升级基础上造兵
         defend();
-        // 仓库建好建市场、升级伐木、在仓库附近继续建房子
+        army_prepare();
+        // 仓库->市场->兵营->马厩、升级伐木、在市场附近继续建房子
         int market_x, markex_y;
         if (count_building(BUILDING_STOCK) == 2 && info.Wood >= BUILD_MARKET_WOOD && count_building2(BUILDING_MARKET) < 1){
-            build(BUILDING_MARKET, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1);
+            build(BUILDING_MARKET, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1);
         }
         if (count_building(BUILDING_MARKET) == 1 && info.Wood >= BUILD_MARKET_WOOD && count_building2(BUILDING_ARMYCAMP) < 1){
-            build(BUILDING_ARMYCAMP, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1);
+            build(BUILDING_ARMYCAMP, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1);
+        }
+        if (count_building(BUILDING_ARMYCAMP) == 1 && info.Wood >= BUILD_STABLE_WOOD && count_building2(BUILDING_STABLE) < 1){
+            build(BUILDING_STABLE, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1);
         }
         for (tagBuilding& building : info.buildings){
             if (building.Type == BUILDING_MARKET && building.Percent >= 100 && info.Wood >= BUILDING_MARKET_WOOD_UPGRADE_WOOD && info.Meat >= BUILDING_MARKET_WOOD_UPGRADE_FOOD){
@@ -711,7 +769,7 @@ void manage(){
             }
         }
         // 先保证升级的建筑要求，再造房子
-        if (count_building(BUILDING_MARKET) == 1 && count_building(BUILDING_ARMYCAMP) == 1 && info.Wood >= BUILD_HOUSE_WOOD){
+        if (count_building(BUILDING_MARKET) == 1 && count_building(BUILDING_STABLE) == 1 && info.Wood >= BUILD_HOUSE_WOOD){
             build(BUILDING_HOME, market_x, markex_y, 2, 12);
         }
         // 时代升级--进入下一个阶段
