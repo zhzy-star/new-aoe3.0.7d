@@ -48,7 +48,7 @@ void mmap(){
             center_y = building.BlockUR;
             center_SN = building.SN;
         }
-        int k;
+        int k = 0;
         switch (building.Type) {
             case BUILDING_CENTER:
             case BUILDING_FARM:
@@ -56,6 +56,7 @@ void mmap(){
             case BUILDING_MARKET:
             case BUILDING_STOCK:
             case BUILDING_GRANARY:
+            case BUILDING_STABLE:
                 k = 3;
                 break;
             case BUILDING_HOME:
@@ -585,22 +586,43 @@ void farm(int num){
 
 // 防御函数
 void defend(){
-    tagArmy* enemy_army = nullptr;
-    for (tagArmy& army : info.enemy_armies) {
-        enemy_army = &army;
-        break;
-    }// 如果有敌军，再找我军
-    if (enemy_army != nullptr && info.enemy_armies.size()) {
-        for (tagArmy& army : info.armies) {
-            if (army.NowState != HUMAN_STATE_ATTACKING) {
-                ai.HumanAction(army.SN, enemy_army->SN);
+    const int tower_r2 = (int)double(DIS_ARROWTOWER) * (int)double(DIS_ARROWTOWER);
+    // ① 箭塔
+    for (tagBuilding& tower : info.buildings){
+        if (tower.Type != BUILDING_ARROWTOWER) continue;
+        if (tower.Percent < 100) continue;              // 没造完不能攻击
+        int target = -1;        // 视野内、射程内最近的敌人
+        int best_d2 = 0;
+        bool locked = false;    // 已经瞄准的敌人是否还在视野里
+        for (const tagArmy& enemy : info.enemy_armies){
+            if (enemy.SN == tower.Project) locked = true;
+            const int dx = enemy.BlockDR - tower.BlockDR;
+            const int dy = enemy.BlockUR - tower.BlockUR;
+            const int d2 = dx * dx + dy * dy;
+            if (d2 <= tower_r2 && (target == -1 || d2 < best_d2)){
+                target = enemy.SN;
+                best_d2 = d2;
             }
         }
-        for (tagBuilding& building : info.buildings){
-            if (building.Type == BUILDING_ARROWTOWER){
-                ai.BuildingAction(building.SN, enemy_army->SN);
+        if (locked) continue;                                  // 瞄准的那个还在视野里 -> 不换、不重下
+        if (target != -1) ai.HumanAction(tower.SN, target);    // 新锁定/换目标（会自动撤销旧关系）
+        else if (tower.Project != -1) ai.BuildingAction(tower.SN, 0);   // 目标已出视野 -> 撤销瞄准
+    }
+    // ② 军队：同样只遍历视野内的敌人；只在空闲时才下命令，避免打断已在执行的攻击
+    for (tagArmy& army : info.armies){
+        if (army.NowState != HUMAN_STATE_IDLE) continue;
+        int target = -1;
+        int best_d2 = 0;
+        for (const tagArmy& enemy : info.enemy_armies){
+            const int dx = enemy.BlockDR - army.BlockDR;
+            const int dy = enemy.BlockUR - army.BlockUR;
+            const int d2 = dx * dx + dy * dy;
+            if (target == -1 || d2 < best_d2){
+                target = enemy.SN;
+                best_d2 = d2;
             }
         }
+        if (target != -1) ai.HumanAction(army.SN, target);
     }
 }
 
@@ -730,7 +752,13 @@ void manage(){
         if (k < 0){
             k = 0;
         }
-        collect_fruit(k);
+        // 浆果收集结束，全部开垦农场
+        if (collect_final){
+            farm_used.clear();
+            farm(6);
+        }else{
+            collect_fruit(k);
+        }
         // 猎物收割结束，一部分去砍树，一部分去采石
         if (int(info.Human_Num) == 12){
             cut_tree(4);
@@ -742,13 +770,13 @@ void manage(){
         }
         build(BUILDING_HOME, center_x, center_y, 2, 4);
         // 造人计划：农民数量在20以内
-        //int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size()) < 20
-        if (info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
+        int farm_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size());
+        if ((farm_num < 20) && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
             for (tagBuilding& building : info.buildings){
                 if (building.Type == BUILDING_CENTER && (building.ProjectPercent <= 0 || building.ProjectPercent == 100)){
                     ai.BuildingAction(building.SN, BUILDING_CENTER_CREATEFARMER);
                     if (building.ProjectPercent == 0){
-                        ai.DebugText("当前人口" + QString::number(info.Human_Num));
+                        ai.DebugText("当前人口:" + QString::number(info.Human_Num) + "  农民数量:" + QString::number(farm_num));
                     }
                     break;
                 }
@@ -756,11 +784,6 @@ void manage(){
         }
         if (int(info.Human_Num - 1) > 11){
             hunt_gazelle(info.Human_Num - 11);
-        }
-        // 浆果收集结束，全部开垦农场
-        if (collect_final){
-            farm_used.clear();
-            farm(6);
         }
         // 祭司先探路，再狗在箭塔下
         if (int(info.Human_Num) < 16){
@@ -798,23 +821,52 @@ void manage(){
         }
     }
     if (now_stage == STAGE_SECOND){
-        hunt_gazelle(5);
-        if (hunt_final){
-            cut_tree(6);
-            dig_stone(3);
-        }else{
-            cut_tree(3);
-        }
-        // 浆果收集结束，全部开垦农场
-        if (collect_final){
+        // 一个合理的农民比例管理
+        int cut_num, stone_num, gold_num, farm_num;
+        if (hunt_final && collect_final){
+            cut_num = int(info.Human_Num * 3/10);
+            farm_num = int(info.Human_Num * 3/10);
+            stone_num = int(info.Human_Num * 3/20);
+            gold_num = max(0, int(info.Human_Num - cut_num - farm_num - stone_num - buildFarmer.size()));
+            cut_tree(cut_num);
             farm_used.clear();
-            farm(6);
+            farm(farm_num);
+            dig_stone(stone_num);
+            dig_gold(gold_num);
+        }else{
+            if (hunt_final){
+                cut_tree(6);
+                dig_stone(3);
+            }else{
+                cut_tree(3);
+                hunt_gazelle(info.Human_Num - 11);
+            }
+            // 浆果收集结束，全部开垦农场
+            if (collect_final){
+                farm_used.clear();
+                farm(6);
+            }else{
+                collect_fruit(6);
+            }
         }
         defend();
         army_prepare();
         // 靶场->
         if (info.Wood >= BUILD_RANGE_WOOD && count_building2(BUILDING_RANGE) < 1){
             build(BUILDING_RANGE, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1);
+        }
+        // 造人计划：农民数量在20以内
+        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size());
+        if ((farmer_num < 20) && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
+            for (tagBuilding& building : info.buildings){
+                if (building.Type == BUILDING_CENTER && (building.ProjectPercent <= 0 || building.ProjectPercent == 100)){
+                    ai.BuildingAction(building.SN, BUILDING_CENTER_CREATEFARMER);
+                    if (building.ProjectPercent == 0){
+                        ai.DebugText("当前人口:" + QString::number(info.Human_Num) + "  农民数量:" + QString::number(farmer_num));
+                    }
+                    break;
+                }
+            }
         }
     }
 }
