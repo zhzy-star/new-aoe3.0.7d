@@ -50,14 +50,20 @@ void mmap(){
         }
         int k;
         switch (building.Type) {
-        case BUILDING_CENTER || BUILDING_FARM || BUILDING_ARMYCAMP || BUILDING_MARKET || BUILDING_STOCK || BUILDING_GRANARY:
-            k = 3;
-            break;
-        case BUILDING_HOME || BUILDING_ARROWTOWER:
-            k = 2;
-            break;
-        default:
-            break;
+            case BUILDING_CENTER:
+            case BUILDING_FARM:
+            case BUILDING_ARMYCAMP:
+            case BUILDING_MARKET:
+            case BUILDING_STOCK:
+            case BUILDING_GRANARY:
+                k = 3;
+                break;
+            case BUILDING_HOME:
+            case BUILDING_ARROWTOWER:
+                k = 2;
+                break;
+            default:
+                break;
         }
         for (int i = 0; i < k; i++){
             for (int j = 0; j < k; j++){
@@ -262,7 +268,9 @@ void hunt_gazelle(int num){
         }
         if (!huntFarmer.empty()){
             for (tagFarmer& farmer : huntFarmer){   // 注意：遍历 huntFarmer
-                ai.HumanAction(farmer.SN, stock_SN);
+//                if (farmer.NowState == HUMAN_STATE_IDLE){
+//                    ai.HumanAction(farmer.SN, stock_SN);
+//                }
                 idleFarmer.push_back(farmer);
             }
             huntFarmer.clear();
@@ -412,7 +420,9 @@ void collect_fruit(int num){
         }
         if (!collectFarmer.empty()){
             for (tagFarmer& farmer : collectFarmer){
-                ai.HumanAction(farmer.SN, granary_SN);
+//                if (farmer.NowState == HUMAN_STATE_IDLE){
+//                    ai.HumanAction(farmer.SN, granary_SN);
+//                }
                 idleFarmer.push_back(farmer);
             }
             collectFarmer.clear();
@@ -572,6 +582,7 @@ void farm(int num){
         }
     }
 }
+
 // 防御函数
 void defend(){
     tagArmy* enemy_army = nullptr;
@@ -720,8 +731,12 @@ void manage(){
             k = 0;
         }
         collect_fruit(k);
+        // 猎物收割结束，一部分去砍树，一部分去采石
         if (int(info.Human_Num) == 12){
             cut_tree(4);
+        }else if (hunt_final){
+            cut_tree(6);
+            dig_stone(3);
         }else{
             cut_tree(3);
         }
@@ -742,18 +757,13 @@ void manage(){
         if (int(info.Human_Num - 1) > 11){
             hunt_gazelle(info.Human_Num - 11);
         }
-        // 猎物收割结束，一部分去砍树，一部分去采石
-        if (hunt_final){
-            cut_tree(6);
-            dig_stone(3);
-        }
         // 浆果收集结束，全部开垦农场
         if (collect_final){
             farm_used.clear();
             farm(6);
         }
         // 祭司先探路，再狗在箭塔下
-        if (count_building(BUILDING_HOME) < 4){
+        if (int(info.Human_Num) < 16){
             explore();
         } else {
             dodge();
@@ -788,7 +798,24 @@ void manage(){
         }
     }
     if (now_stage == STAGE_SECOND){
-
+        hunt_gazelle(5);
+        if (hunt_final){
+            cut_tree(6);
+            dig_stone(3);
+        }else{
+            cut_tree(3);
+        }
+        // 浆果收集结束，全部开垦农场
+        if (collect_final){
+            farm_used.clear();
+            farm(6);
+        }
+        defend();
+        army_prepare();
+        // 靶场->
+        if (info.Wood >= BUILD_RANGE_WOOD && count_building2(BUILDING_RANGE) < 1){
+            build(BUILDING_RANGE, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1);
+        }
     }
 }
 
