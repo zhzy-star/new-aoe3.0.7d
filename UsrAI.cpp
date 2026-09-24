@@ -26,6 +26,18 @@ std::vector<tagFarmer>buildFarmer;
 
 UsrAI ai;
 
+
+// 安全函数--用于不越界
+int safe(int x) {
+    if (x >= 100) return 99;
+    if (x < 0)    return 0;
+    return x;
+}
+double safe(double x) {
+    if (x >= 3534.3) return 3534.3;
+    if (x < 0)    return 0;
+    return x;
+}
 // 功能函数
 void mmap(){
     memset(my_map, 0, sizeof(my_map));
@@ -49,7 +61,7 @@ void mmap(){
         }
         for (int i = 0; i < k; i++){
             for (int j = 0; j < k; j++){
-                my_map[building.BlockDR+i][building.BlockUR+j] += building.Type;
+                my_map[safe(building.BlockDR+i)][safe(building.BlockUR+j)] += building.Type;
             }
         } // 建筑有占地面积，而遍历只能遍历到左上角
     }
@@ -59,18 +71,6 @@ void mmap(){
     for (tagFarmer& farmer: info.farmers){
         my_map[farmer.BlockDR][farmer.BlockUR] = 300;
     }
-}
-
-// 安全函数--用于不越界
-int safe(int x) {
-    if (x >= 100) return 99;
-    if (x < 0)    return 0;
-    return x;
-}
-double safe(double x) {
-    if (x >= 3534.3) return 3534.3;
-    if (x < 0)    return 0;
-    return x;
 }
 // 从 (a, b) 开始，由近到远（BFS 螺旋）查找 k*k 的空地，返回 1 表示找到，0 表示未找到
 int find_land(int a, int b, int& x, int& y, int k) {
@@ -513,21 +513,22 @@ void build(int type, int aim_x, int aim_y, int k, int num){
         buildFarmer.push_back(idleFarmer.back());
         idleFarmer.pop_back();
     }
-    for (tagFarmer& farmer : buildFarmer){
-        if (farmer.NowState == HUMAN_STATE_IDLE){
-            if (find_land(aim_x, aim_y, x, y, k)){
-                ai.HumanBuild(farmer.SN, type, x, y);
-                break;
+    if (!buildFarmer.empty()){
+        for (tagFarmer& farmer : buildFarmer){
+            if (farmer.NowState == HUMAN_STATE_IDLE){
+                if (find_land(aim_x, aim_y, x, y, k)){
+                    ai.HumanBuild(farmer.SN, type, x, y);
+                    break;
+                }
             }
         }
     }
 }
-int farm_flag[N] = {0};
+unordered_set<int> farm_used;   // 记录本回合已分配过的农场 SN
 void farm(int num){
-    // 农场检测
+    //农场检测
     int farm_num = count_building2(BUILDING_FARM);
-    const int N = 1e6 + 10;
-    int farmer_num = collectFarmer.size();
+    int farmer_num = (int)collectFarmer.size();
     while ((int)collectFarmer.size() < num && !idleFarmer.empty()){
         collectFarmer.push_back(idleFarmer.back());
         idleFarmer.pop_back();
@@ -536,33 +537,33 @@ void farm(int num){
         idleFarmer.push_back(collectFarmer.back());
         collectFarmer.pop_back();
     }
-    if (!collectFarmer.empty()){
-        if (farm_num < farmer_num){
-            for (int i = collectFarmer.size() - 1; i >= 0; i--){
-                if (collectFarmer[i].NowState == HUMAN_STATE_IDLE && info.Wood >= BUILD_FARM_WOOD){
-                    int farm_x, farm_y;
-                    if (find_land(collectFarmer[i].BlockDR, collectFarmer[i].BlockUR, farm_x, farm_y, 3)){
-                        ai.HumanBuild(collectFarmer[i].SN, BUILDING_FARM, farm_x, farm_y);
-                        break;
-                    }
-                }
-            }
-        }// 农田不够--造田
-        for (int i = 0; i < max(farm_num, 0); i++){
-            if (collectFarmer[i].NowState == HUMAN_STATE_IDLE){
-                for (tagBuilding& building : info.buildings){
-                    if (building.Type == BUILDING_FARM && building.Percent >= 100 && farm_flag[building.SN] != 1){
-                        ai.HumanAction(collectFarmer[i].SN, building.SN);
-                        farm_flag[building.SN] = 1;
-                        break;
-                    }
+    if (collectFarmer.empty()) return;
+    //农田不够 -- 造田
+    if (farm_num < farmer_num){
+        for (int i = (int)collectFarmer.size() - 1; i >= 0; i--){
+            if (collectFarmer[i].NowState == HUMAN_STATE_IDLE && info.Wood >= BUILD_FARM_WOOD){
+                int farm_x, farm_y;
+                if (find_land(collectFarmer[i].BlockDR, collectFarmer[i].BlockUR, farm_x, farm_y, 3)){
+                    ai.HumanBuild(collectFarmer[i].SN, BUILDING_FARM, farm_x, farm_y);
+                    break;
                 }
             }
         }
     }
+    // 给空闲农夫分配农场工作
+    int work_cnt = min(farm_num, (int)collectFarmer.size());
+    for (int i = 0; i < work_cnt; i++){
+        if (collectFarmer[i].NowState != HUMAN_STATE_IDLE) continue;
+        for (tagBuilding& building : info.buildings){
+            if (building.Type != BUILDING_FARM) continue;
+            if (building.Percent < 100) continue;
+            if (farm_used.count(building.SN)) continue;   // 本回合已分配
+            ai.HumanAction(collectFarmer[i].SN, building.SN);
+            farm_used.insert(building.SN);
+            break;
+        }
+    }
 }
-
-
 // 防御函数
 void defend(){
     tagArmy* enemy_army = nullptr;
@@ -740,7 +741,8 @@ void manage(){
         }
         // 浆果收集结束，全部开垦农场
         if (collect_final){
-            farm();
+            farm_used.clear();
+            farm(6);
         }
         // 祭司先探路，再狗在箭塔下
         if (count_building(BUILDING_HOME) < 4){
@@ -756,7 +758,7 @@ void manage(){
         if (count_building(BUILDING_STOCK) == 2 && info.Wood >= BUILD_MARKET_WOOD && count_building2(BUILDING_MARKET) < 1){
             build(BUILDING_MARKET, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1);
         }
-        if (count_building(BUILDING_MARKET) == 1 && info.Wood >= BUILD_MARKET_WOOD && count_building2(BUILDING_ARMYCAMP) < 1){
+        if (count_building(BUILDING_MARKET) == 1 && info.Wood >= BUILD_ARMYCAMP_WOOD && count_building2(BUILDING_ARMYCAMP) < 1){
             build(BUILDING_ARMYCAMP, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1);
         }
         if (count_building(BUILDING_ARMYCAMP) == 1 && info.Wood >= BUILD_STABLE_WOOD && count_building2(BUILDING_STABLE) < 1){
