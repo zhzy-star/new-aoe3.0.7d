@@ -61,7 +61,7 @@ void mmap(){
         }
         for (int i = 0; i < k; i++){
             for (int j = 0; j < k; j++){
-                my_map[safe(building.BlockDR+i)][safe(building.BlockUR+j)] += building.Type;
+                my_map[building.BlockDR+i][building.BlockUR+j] += building.Type;
             }
         } // 建筑有占地面积，而遍历只能遍历到左上角
     }
