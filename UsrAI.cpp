@@ -68,7 +68,7 @@ int safe(int x) {
     return x;
 }
 double safe(double x) {
-    if (x >= 100) return 99;
+    if (x >= 3534.3) return 3534.3;
     if (x < 0)    return 0;
     return x;
 }
@@ -550,7 +550,7 @@ void defend(){
 static int explore_index = 0;          // 当前巡逻点下标
 static double explore_last_x = -1;     // 上一次下发的目标点
 static double explore_last_y = -1;
-static const double EXPLORE_RADIUS = 3.0;   // 3 个大格
+static const double EXPLORE_RADIUS = 7.0;   // 7 个大格
 // 8 个方向的单位向量（含对角）
 static const double DIR8[8][2] = {
     { 1,  0}, { 1,  1}, { 0,  1}, {-1,  1},
@@ -565,7 +565,7 @@ void explore(){
     // 1. 找祭司
        tagArmy* flamen = nullptr;
        for (tagArmy& army : info.armies){
-           if (army.Sort == ARMY_FLAMEN){
+           if (army.Sort == AT_PRIEST){
                flamen = &army;
                break;
            }
@@ -618,21 +618,24 @@ void dodge(){
         return;
     }  // 没有箭塔就别乱跑，或者直接躲回 center
 
-    // 2. 目标点用格子坐标，safe 保证 0~99
-    double target_x = safe(base_x * 35.5);
-    double target_y = safe(base_y * 35.5);
+    // 2. 目标点用细节坐标，先计算相关偏移
+    double dx = base_x - 50 > 0 ? 0.8 : -0.8;
+    double dy = base_y - 50 > 0 ? 0.8 : -0.8;
+    double target_x = safe((base_x + dx) * 35.7);
+    double target_y = safe((base_y + dy) * 35.7);
 
     for (tagArmy& army : info.armies){
-        if (army.Sort == ARMY_FLAMEN){
+        if (army.Sort == AT_PRIEST && army.NowState == HUMAN_STATE_IDLE){
             // 距离目标还远才移动，避免每帧重复下令
-            if (find_distance(army.BlockDR, army.BlockUR, target_x, target_y) > 2.0){
+            if (find_distance(army.BlockDR, army.BlockUR, base_x, base_y) > 2.0){
                 ai.HumanMove(army.SN, target_x, target_y);
             }
             break;
         }
     }
 }
-void technology_advance(){}
+void army_prepare(){}
+
 
 // 阶段管理函数
 void manage(){
