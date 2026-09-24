@@ -409,6 +409,7 @@ void collect_fruit(int num){
         }
     }
     int granary_SN = center_SN;
+    int granary_x = center_x, granary_y = center_y;
     for (tagBuilding& building : info.buildings){
         if (building.Type == BUILDING_GRANARY){
              granary_SN = building.SN;
@@ -421,9 +422,9 @@ void collect_fruit(int num){
         }
         if (!collectFarmer.empty()){
             for (tagFarmer& farmer : collectFarmer){
-//                if (farmer.NowState == HUMAN_STATE_IDLE){
-//                    ai.HumanAction(farmer.SN, granary_SN);
-//                }
+                if (farmer.NowState == HUMAN_STATE_IDLE){
+                    ai.HumanMove(farmer.SN, granary_x * 35.7, granary_y * 35.7);
+                }
                 idleFarmer.push_back(farmer);
             }
             collectFarmer.clear();
@@ -535,10 +536,9 @@ void build(int type, int aim_x, int aim_y, int k, int num){
         }
     }
 }
-unordered_set<int> farm_used;   // 记录本回合已分配过的农场 SN
 void farm(int num){
     //农场检测
-    int farm_num = count_building2(BUILDING_FARM);
+    int farm_num = count_building(BUILDING_FARM);
     int farmer_num = (int)collectFarmer.size();
     while ((int)collectFarmer.size() < num && !idleFarmer.empty()){
         collectFarmer.push_back(idleFarmer.back());
@@ -558,7 +558,7 @@ void farm(int num){
             break;
         }
     }
-    if (farm_num < farmer_num){
+    if (count_building2(BUILDING_FARM) < farmer_num){
         for (int i = (int)collectFarmer.size() - 1; i >= 0; i--){
             if (collectFarmer[i].NowState == HUMAN_STATE_IDLE && info.Wood >= BUILD_FARM_WOOD){
                 int farm_x, farm_y;
@@ -569,16 +569,24 @@ void farm(int num){
             }
         }
     }
-    // 给空闲农夫分配农场工作
+    // 给空闲农夫分配农场工作：每帧现场判定占用，不用 farm_used
     int work_cnt = min(farm_num, (int)collectFarmer.size());
     for (int i = 0; i < work_cnt; i++){
         if (collectFarmer[i].NowState != HUMAN_STATE_IDLE) continue;
         for (tagBuilding& building : info.buildings){
             if (building.Type != BUILDING_FARM) continue;
             if (building.Percent < 100) continue;
-            if (farm_used.count(building.SN)) continue;   // 本回合已分配
+            // 现场判定：这块田是否已被某个“有效占用”的农民盯上
+            bool occupied = false;
+            for (tagHuman& farmer : collectFarmer){
+                if (farmer.WorkObjectSN != building.SN) continue;
+                // 状态有效 且 距离不算离谱，才算真占用
+                if (farmer.NowState != HUMAN_STATE_IDLE){
+                    occupied = true;
+                }
+            }
+            if (occupied) continue;
             ai.HumanAction(collectFarmer[i].SN, building.SN);
-            farm_used.insert(building.SN);
             break;
         }
     }
@@ -624,6 +632,44 @@ void defend(){
         }
         if (target != -1) ai.HumanAction(army.SN, target);
     }
+    // ③ 祭司：在脱战的时候给各兵种回血
+    static int priest_x = 0, priest_y = 0;
+    if (info.enemy_armies.empty()){
+        for (tagArmy& priest : info.armies){
+            if (priest.Sort == AT_PRIEST && priest.NowState == HUMAN_STATE_IDLE){
+                for (tagArmy& army : info.armies){
+                    if (army.Blood < army.MaxBlood && army.Sort != AT_PRIEST && find_distance(priest.BlockDR, priest.BlockUR, army.BlockDR, army.BlockUR) < 8){
+                        ai.HumanAction(priest.SN, army.SN);
+                        break;
+                    }
+                }
+                priest_x = priest.BlockDR;
+                priest_y = priest.BlockUR;
+                break;
+            }
+        }
+    }
+    // ④ 军队：在脱战的时候围着祭司
+    if (info.enemy_armies.empty()){
+        if (priest_x || priest_y){
+            const int dx4[4] = { 0,  0, -1, 1};
+            const int dy4[4] = {-1,  1,  0, 0};
+            int idx = 0;
+            for (tagArmy& army : info.armies){
+                if (army.Sort == AT_PRIEST) continue;
+                if (army.NowState != HUMAN_STATE_IDLE) continue;
+                int tx = priest_x + dx4[idx % 4];
+                int ty = priest_y + dy4[idx % 4];
+                idx++;
+                if (tx < 0 || tx >= 100 || ty < 0 || ty >= 100) continue;
+                if (my_map[tx][ty] != 0) continue;
+                if (find_distance(army.BlockDR, army.BlockUR, tx, ty) < 3) continue;
+                ai.HumanMove(army.SN, tx * 35.5, ty * 35.5);
+                break;
+            }
+        }
+    }
+
 }
 
 // ===== 祭司探路状态 =====
@@ -656,9 +702,23 @@ void explore(){
        double tx, ty;
        get_explore_point(explore_index, tx, ty);
 
+       // 当前点不可用 -> 顺时针换方向，最多试 8 次
+       int tries = 0;
+       while (my_map[(int)tx][(int)ty] != 0 && tries < 8){
+           explore_index = (explore_index + 1) % 8;
+           get_explore_point(explore_index, tx, ty);
+           tries++;
+       }
+
+       // 8 个方向都不可用 -> 回中心
+       if (tries >= 8){
+           tx = center_x;
+           ty = center_y;
+       }
+
        // 3. 判断是否到达当前点（用格子坐标算距离）
        double dist = find_distance(flamen->BlockDR, flamen->BlockUR, tx, ty);
-       if (dist <= 1.5){
+       if (dist <= 3){
            // 到达 -> 切换到下一个巡逻点
            explore_index = (explore_index + 1) % 8;
            get_explore_point(explore_index, tx, ty);
@@ -754,7 +814,6 @@ void manage(){
         }
         // 浆果收集结束，全部开垦农场
         if (collect_final){
-            farm_used.clear();
             farm(6);
         }else{
             collect_fruit(k);
@@ -767,6 +826,9 @@ void manage(){
             dig_stone(3);
         }else{
             cut_tree(3);
+        }
+        if (int(info.Human_Num - 1) > 11){
+            hunt_gazelle(info.Human_Num - 11);
         }
         build(BUILDING_HOME, center_x, center_y, 2, 4);
         // 造人计划：农民数量在20以内
@@ -781,9 +843,6 @@ void manage(){
                     break;
                 }
             }
-        }
-        if (int(info.Human_Num - 1) > 11){
-            hunt_gazelle(info.Human_Num - 11);
         }
         // 祭司先探路，再狗在箭塔下
         if (int(info.Human_Num) < 16){
@@ -829,7 +888,6 @@ void manage(){
             stone_num = int(info.Human_Num * 3/20);
             gold_num = max(0, int(info.Human_Num - cut_num - farm_num - stone_num - buildFarmer.size()));
             cut_tree(cut_num);
-            farm_used.clear();
             farm(farm_num);
             dig_stone(stone_num);
             dig_gold(gold_num);
@@ -843,7 +901,6 @@ void manage(){
             }
             // 浆果收集结束，全部开垦农场
             if (collect_final){
-                farm_used.clear();
                 farm(6);
             }else{
                 collect_fruit(6);
