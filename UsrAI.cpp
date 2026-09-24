@@ -50,10 +50,10 @@ void mmap(){
         }
         int k;
         switch (building.Type) {
-        case BUILDING_CENTER:
+        case BUILDING_CENTER || BUILDING_FARM || BUILDING_ARMYCAMP || BUILDING_MARKET || BUILDING_STOCK || BUILDING_GRANARY:
             k = 3;
             break;
-        case BUILDING_HOME:
+        case BUILDING_HOME || BUILDING_ARROWTOWER:
             k = 2;
             break;
         default:
@@ -538,12 +538,20 @@ void farm(int num){
         collectFarmer.pop_back();
     }
     if (collectFarmer.empty()) return;
-    //农田不够 -- 造田
+    //农田不够 -- 造田(在谷仓附近)
+    int granary_x, granary_y;
+    for (tagBuilding& building : info.buildings){
+        if (building.Type == BUILDING_GRANARY){
+            granary_x = building.BlockDR;
+            granary_y = building.BlockUR;
+            break;
+        }
+    }
     if (farm_num < farmer_num){
         for (int i = (int)collectFarmer.size() - 1; i >= 0; i--){
             if (collectFarmer[i].NowState == HUMAN_STATE_IDLE && info.Wood >= BUILD_FARM_WOOD){
                 int farm_x, farm_y;
-                if (find_land(collectFarmer[i].BlockDR, collectFarmer[i].BlockUR, farm_x, farm_y, 3)){
+                if (find_land(granary_x, granary_y, farm_x, farm_y, 3)){
                     ai.HumanBuild(collectFarmer[i].SN, BUILDING_FARM, farm_x, farm_y);
                     break;
                 }
