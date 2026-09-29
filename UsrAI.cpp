@@ -57,6 +57,7 @@ void mmap(){
             case BUILDING_STOCK:
             case BUILDING_GRANARY:
             case BUILDING_STABLE:
+            case BUILDING_RANGE:
                 k = 3;
                 break;
             case BUILDING_HOME:
@@ -77,6 +78,9 @@ void mmap(){
     }
     for (tagFarmer& farmer: info.farmers){
         my_map[farmer.BlockDR][farmer.BlockUR] = 300;
+    }
+    for (tagArmy& army: info.armies){
+        my_map[army.BlockDR][army.BlockUR] = 400;
     }
 }
 // 从 (a, b) 开始，由近到远（BFS 螺旋）查找 k*k 的空地，返回 1 表示找到，0 表示未找到
@@ -527,6 +531,10 @@ void build(int type, int aim_x, int aim_y, int k, int num){
         buildFarmer.push_back(idleFarmer.back());
         idleFarmer.pop_back();
     }
+    while ((int)buildFarmer.size() > 1 && !buildFarmer.empty()){
+        idleFarmer.push_back(buildFarmer.back());
+        buildFarmer.pop_back();
+    }
     if (!buildFarmer.empty()){
         for (tagFarmer& farmer : buildFarmer){
             if (farmer.NowState == HUMAN_STATE_IDLE){
@@ -622,14 +630,19 @@ void defend(){
     for (tagArmy& army : info.armies){
         if (army.NowState != HUMAN_STATE_IDLE) continue;
         int target = -1;
-        int best_d2 = 16;
+        int best_d2 = 4;
         for (const tagArmy& enemy : info.enemy_armies){
             const int dx = enemy.BlockDR - army.BlockDR;
             const int dy = enemy.BlockUR - army.BlockUR;
             const int d2 = dx * dx + dy * dy;
-            if (target == -1 || d2 < best_d2){
+            if (target == -1){
                 target = enemy.SN;
-                best_d2 = d2;
+            }
+            if (army.Sort == AT_PRIEST){
+                if (target == -1 && d2 < best_d2){
+                    target = enemy.SN;
+                    best_d2 = d2;
+                }
             }
         }
         if (target != -1) ai.HumanAction(army.SN, target);
@@ -743,6 +756,7 @@ void explore(){
 
 }
 // 祭司逃跑策略
+int arrow_allowed = 0;
 void dodge(){
     // 1. 找到最近的箭塔（或己方中心）作为躲避参照
     double base_x = center_x, base_y = center_y;  // 默认躲回主城
@@ -771,6 +785,21 @@ void dodge(){
             // 距离目标还远才移动，避免每帧重复下令
             if (find_distance(army.BlockDR, army.BlockUR, base_x, base_y) > 2.0){
                 ai.HumanMove(army.SN, target_x, target_y);
+            }else{
+                for (tagBuilding& building : info.buildings){
+                    if (building.Type == BUILDING_GRANARY){
+                        if (building.ProjectPercent < 0){
+                            ai.BuildingAction(building.SN, BUILDING_GRANARY_ARROWTOWER);
+                            break;
+                        } else if (building.ProjectPercent >= 100){
+                            arrow_allowed = 1;
+                            break;
+                        }
+                    }
+                }
+                if (arrow_allowed == 1){
+                    build(BUILDING_ARROWTOWER, army.BlockDR, army.BlockUR, 2, 2);
+                }
             }
             break;
         }
@@ -778,20 +807,51 @@ void dodge(){
 }
 void army_prepare(){
     // 保证升级的情况下造兵
-    if (info.Meat > 750 || info.civilizationStage == CIVILIZATION_BRONZEAGE){
+    if (info.Meat >= 660 || info.civilizationStage == CIVILIZATION_BRONZEAGE){
         // 兵种管理
         for (tagBuilding& building : info.buildings){
             if (building.Type == BUILDING_ARMYCAMP){
-
+                // 先造两个棍棒兵，两个投石兵
+                int count = 0;
+                for (tagArmy& army : info.armies){
+                    if (army.Sort == AT_SLINGER){
+                        count++;
+                    }
+                }
+                if (count < 2){
+                    if ((building.ProjectPercent >= 100 || building.ProjectPercent < 0) && int(info.Human_Num) < info.Human_MaxNum){
+                        ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_CREATE_SLINGER);
+                    }
+                }
             }
             if (building.Type == BUILDING_STABLE){
-
+                // 再造两个骑兵
+                int count = 0;
+                for (tagArmy& army : info.armies){
+                    if (army.Sort == AT_SCOUT){
+                        count++;
+                    }
+                }
+                if (count < 2){
+                    if ((building.ProjectPercent >= 100 || building.ProjectPercent < 0) && int(info.Human_Num) < info.Human_MaxNum){
+                        ai.BuildingAction(building.SN, BUILDING_STABLE_CREATE_SCOUT);
+                    }
+                }
             }
             if (building.Type == BUILDING_RANGE){
-
+                // 再造两个弓箭手
             }
         }
     }
+    if (info.civilizationStage == CIVILIZATION_BRONZEAGE && info.Gold >= BUILDING_ARMYCAMP_RESEARCH_LOGISTICS_GOLD && info.Meat >= BUILDING_ARMYCAMP_RESEARCH_LOGISTICS_FOOD){
+        // 升级兵种限制
+        for (tagBuilding& building : info.buildings){
+            if (building.Type == BUILDING_ARMYCAMP){
+                ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_RESEARCH_LOGISTICS);
+            }
+        }
+    }
+
 }
 
 
