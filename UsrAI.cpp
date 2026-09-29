@@ -421,9 +421,11 @@ void collect_fruit(int num){
             collect_final = 1;
         }
         if (!collectFarmer.empty()){
+            int i = -4, j = -4;
             for (tagFarmer& farmer : collectFarmer){
                 if (farmer.NowState == HUMAN_STATE_IDLE){
-                    ai.HumanMove(farmer.SN, granary_x * 35.7, granary_y * 35.7);
+                    ai.HumanMove(farmer.SN, granary_x * 35.7 + i%8, granary_y * 35.7 + j%8);
+                    i++, j++;
                 }
                 idleFarmer.push_back(farmer);
             }
@@ -620,7 +622,7 @@ void defend(){
     for (tagArmy& army : info.armies){
         if (army.NowState != HUMAN_STATE_IDLE) continue;
         int target = -1;
-        int best_d2 = 0;
+        int best_d2 = 16;
         for (const tagArmy& enemy : info.enemy_armies){
             const int dx = enemy.BlockDR - army.BlockDR;
             const int dy = enemy.BlockUR - army.BlockUR;
@@ -805,34 +807,37 @@ void manage(){
                 }
             }
         }
-        // 开局4个浆果，3个砍树，1个修房子
-        // 先修两个房子，房子修好之后6个浆果
-        // 剩下的人打猎
-        int k = min(int(info.Human_Num - 1) - 4, 6);
-        if (k < 0){
-            k = 0;
-        }
-        // 浆果收集结束，全部开垦农场
-        if (collect_final){
-            farm(6);
-        }else{
-            collect_fruit(k);
-        }
-        // 猎物收割结束，一部分去砍树，一部分去采石
-        if (int(info.Human_Num) == 12){
-            cut_tree(4);
-        }else if (hunt_final){
-            cut_tree(6);
-            dig_stone(3);
-        }else{
+//        // 人口管理函数
+        int farm_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size());
+        if (farm_num <= 9){
+            // 开局4个浆果，3个砍树，1个修房子
+            collect_fruit(4);
             cut_tree(3);
-        }
-        if (int(info.Human_Num - 1) > 11){
-            hunt_gazelle(info.Human_Num - 11);
+        } else if (farm_num <= 16){
+            // 先修两个房子，房子修好之后6个浆果
+            // 剩下的人打猎
+            collect_fruit(6);
+            cut_tree(3);
+            hunt_gazelle(farm_num - 10);
+        } else {
+            // 6人浆果/农场，5人打猎，1人造房子
+            // 剩下的砍树，打猎的结束后：3个石头，2个砍树
+            int k = 0;
+            if (collect_final){
+                farm(6);
+            }else{
+                collect_fruit(6);
+            }
+            if (hunt_final){
+                k = 2;
+                dig_stone(3);
+            }else{
+                hunt_gazelle(5);
+            }
+            cut_tree(farm_num - 11 + k);
         }
         build(BUILDING_HOME, center_x, center_y, 2, 4);
         // 造人计划：农民数量在20以内
-        int farm_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size());
         if ((farm_num < 20) && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
             for (tagBuilding& building : info.buildings){
                 if (building.Type == BUILDING_CENTER && (building.ProjectPercent <= 0 || building.ProjectPercent == 100)){
