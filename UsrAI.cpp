@@ -428,7 +428,7 @@ void collect_fruit(int num){
             int i = 0;
             for (tagFarmer& farmer : collectFarmer){
                 if (farmer.NowState == HUMAN_STATE_IDLE){
-                    ai.HumanMove(farmer.SN, granary_x * 35.7 + (i%8) * 5, granary_y * 35.7 + (i%8) * 5);
+                    ai.HumanMove(farmer.SN, granary_x * 35.7 + (i%8) * 10, granary_y * 35.7 + (i%8) * 10);
                     i++;
                 }
                 idleFarmer.push_back(farmer);
@@ -456,7 +456,7 @@ void collect_fruit(int num){
     }
 }
 void cut_tree(int num){
-    if (num <= 0){
+    if (num < 0){
         return;
     }
     int farmer_num = cutFarmer.size();
@@ -478,7 +478,7 @@ void cut_tree(int num){
     }
 }
 void dig_stone(int num){
-    if (num <= 0){
+    if (num < 0){
         return;
     }
     int farmer_num = stoneFarmer.size();
@@ -500,7 +500,7 @@ void dig_stone(int num){
     }
 }
 void dig_gold(int num){
-    if (num <= 0){
+    if (num < 0){
         return;
     }
     int farmer_num = goldFarmer.size();
@@ -598,13 +598,55 @@ void farm(int num){
     }
 }
 void build_finish(){
-
+    if (!buildFarmer.empty()){
+        if (buildFarmer.front().NowState == HUMAN_STATE_IDLE){
+            for (tagBuilding& building : info.buildings){
+                if (building.Percent < 100){
+                    ai.HumanAction(buildFarmer.front().SN, building.SN);
+                    break;
+                }
+            }
+        }
+    }
 }
 
+int safe_x, safe_y;
+int priest_SN;
+// 保证祭司不离开防御塔函数
+bool priest_safe(tagArmy target){
+    if (find_distance(target.BlockDR, target.BlockUR, safe_x, safe_y) < 5){
+        return true;
+    }
+    return false;
+}
+// 抓远程单位
+static bool is_enemy_ranged(tagArmy enemy){
+    switch (enemy.Sort){
+    case AT_SLINGER: case AT_BOWMAN: case AT_IMPROVED:
+    case AT_COMPOSITE_BOWMAN: case AT_CHARIOT_ARCHER:
+    case AT_STONE_THROWER: case AT_SHIP:
+        return true;
+    default:            // AT_PRIEST 是转化单位，不算远程攻击
+        return false;
+    }
+}
 // 防御函数
 void defend(){
+    int protect_priest = 0;
+    for (tagArmy& enemy : info.enemy_armies){
+        if (enemy.WorkObjectSN == priest_SN){
+            if (is_enemy_ranged(enemy)){
+                protect_priest = 1;
+            }else{
+                protect_priest = 2;
+            }
+        }
+        if (is_enemy_ranged(enemy) && !protect_priest){
+            protect_priest = 3;
+        }
+    }// 优先保护祭司
     const int tower_r2 = (int)double(DIS_ARROWTOWER) * (int)double(DIS_ARROWTOWER);
-    // ① 箭塔
+    // ① 箭塔 -- 优先进攻瞄准祭司单位
     for (tagBuilding& tower : info.buildings){
         if (tower.Type != BUILDING_ARROWTOWER) continue;
         if (tower.Percent < 100) continue;              // 没造完不能攻击
@@ -616,16 +658,28 @@ void defend(){
             const int dx = enemy.BlockDR - tower.BlockDR;
             const int dy = enemy.BlockUR - tower.BlockUR;
             const int d2 = dx * dx + dy * dy;
-            if (d2 <= tower_r2 && (target == -1 || d2 < best_d2)){
-                target = enemy.SN;
-                best_d2 = d2;
+            if (protect_priest == 1){
+                if (d2 <= tower_r2 && (target == -1 || d2 < best_d2) && enemy.WorkObjectSN == priest_SN && is_enemy_ranged(enemy)){
+                    target = enemy.SN;
+                    best_d2 = d2;
+                }
+            }else if (protect_priest == 2){
+                if (d2 <= tower_r2 && (target == -1 || d2 < best_d2) && enemy.WorkObjectSN == priest_SN){
+                    target = enemy.SN;
+                    best_d2 = d2;
+                }
+            }else{
+                if (d2 <= tower_r2 && (target == -1 || d2 < best_d2)){
+                    target = enemy.SN;
+                    best_d2 = d2;
+                }
             }
         }
         if (locked) continue;                                  // 瞄准的那个还在视野里 -> 不换、不重下
         if (target != -1) ai.HumanAction(tower.SN, target);    // 新锁定/换目标（会自动撤销旧关系）
         else if (tower.Project != -1) ai.BuildingAction(tower.SN, 0);   // 目标已出视野 -> 撤销瞄准
     }
-    // ② 军队：同样只遍历视野内的敌人；只在空闲时才下命令，避免打断已在执行的攻击
+    // ② 军队：同样只遍历视野内的敌人；只在空闲时才下命令，避免打断已在执行的攻击 -- 优先进攻远程单位
     for (tagArmy& army : info.armies){
         if (army.NowState != HUMAN_STATE_IDLE) continue;
         int target = -1;
@@ -634,13 +688,26 @@ void defend(){
             const int dx = enemy.BlockDR - army.BlockDR;
             const int dy = enemy.BlockUR - army.BlockUR;
             const int d2 = dx * dx + dy * dy;
-            if (target == -1){
-                target = enemy.SN;
-            }
             if (army.Sort == AT_PRIEST){
-                if (target == -1 && d2 < best_d2){
+                if (target == -1 && priest_safe(enemy)){
                     target = enemy.SN;
                     best_d2 = d2;
+                }
+            }else{
+                if (protect_priest == 1){
+                    if (enemy.WorkObjectSN == priest_SN && is_enemy_ranged(enemy)){
+                        if (target == -1){
+                            target = enemy.SN;
+                        }
+                    }
+                }else if (protect_priest == 2){
+                    if (enemy.WorkObjectSN == priest_SN && target == -1){
+                        target = enemy.SN;
+                    }
+                }else{
+                    if (target == -1){
+                        target = enemy.SN;
+                    }
                 }
             }
         }
@@ -652,7 +719,7 @@ void defend(){
         for (tagArmy& priest : info.armies){
             if (priest.Sort == AT_PRIEST && priest.NowState == HUMAN_STATE_IDLE){
                 for (tagArmy& army : info.armies){
-                    if (army.Blood < army.MaxBlood && army.Sort != AT_PRIEST && find_distance(priest.BlockDR, priest.BlockUR, army.BlockDR, army.BlockUR) < 8){
+                    if (army.Blood < army.MaxBlood && army.Sort != AT_PRIEST && priest_safe(army)){
                         ai.HumanAction(priest.SN, army.SN);
                         break;
                     }
@@ -677,7 +744,7 @@ void defend(){
                 idx++;
                 if (tx < 0 || tx >= 100 || ty < 0 || ty >= 100) continue;
                 if (my_map[tx][ty] != 0) continue;
-                if (find_distance(army.BlockDR, army.BlockUR, tx, ty) < 3) continue;
+                if (find_distance(army.BlockDR, army.BlockUR, tx, ty) < 6) continue;
                 ai.HumanMove(army.SN, tx * 35.5, ty * 35.5);
             }
         }
@@ -706,6 +773,7 @@ void explore(){
        for (tagArmy& army : info.armies){
            if (army.Sort == AT_PRIEST){
                flamen = &army;
+               priest_SN = army.SN;
                break;
            }
        }
@@ -782,6 +850,8 @@ void dodge(){
     }  // 没有箭塔就别乱跑，或者直接躲回 center
     base_x = (x1 + x2)/2.0 + 1;
     base_y = (y1 + y2)/2.0 + 1;
+    safe_x = base_x;
+    safe_y = base_y;
 
     // 2. 目标点用细节坐标，先计算相关偏移
     double target_x = safe(base_x * 35.7);
@@ -811,7 +881,7 @@ void army_prepare(){
         // 兵种管理
         for (tagBuilding& building : info.buildings){
             if (building.Type == BUILDING_ARMYCAMP){
-                // 先造两个棍棒兵，两个投石兵
+                // 先造两个棍棒兵
                 int count = 0;
                 for (tagArmy& army : info.armies){
                     if (army.Sort == AT_SLINGER){
@@ -819,7 +889,7 @@ void army_prepare(){
                     }
                 }
                 if (count < 2){
-                    if ((building.ProjectPercent >= 100 || building.ProjectPercent < 0) && int(info.Human_Num) < info.Human_MaxNum){
+                    if ((building.ProjectPercent >= 100 || building.ProjectPercent <= 0) && int(info.Human_Num) < info.Human_MaxNum){
                         ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_CREATE_SLINGER);
                     }
                 }
@@ -833,13 +903,24 @@ void army_prepare(){
                     }
                 }
                 if (count < 2){
-                    if ((building.ProjectPercent >= 100 || building.ProjectPercent < 0) && int(info.Human_Num) < info.Human_MaxNum){
+                    if ((building.ProjectPercent >= 100 || building.ProjectPercent <= 0) && int(info.Human_Num) < info.Human_MaxNum){
                         ai.BuildingAction(building.SN, BUILDING_STABLE_CREATE_SCOUT);
                     }
                 }
             }
             if (building.Type == BUILDING_RANGE){
                 // 再造两个弓箭手
+                int count = 0;
+                for (tagArmy& army : info.armies){
+                    if (army.Sort == AT_BOWMAN){
+                        count++;
+                    }
+                }
+                if (count < 2){
+                    if ((building.ProjectPercent >= 100 || building.ProjectPercent <= 0) && int(info.Human_Num) < info.Human_MaxNum){
+                        ai.BuildingAction(building.SN, BUILDING_RANGE_CREATE_BOWMAN);
+                    }
+                }
             }
         }
     }
@@ -893,6 +974,11 @@ void manage(){
                 dig_stone(3);
             }else{
                 hunt_gazelle(5);
+                if (info.Stone < 30){
+                    dig_stone(1);
+                }else{
+                    dig_stone(0);
+                }
             }
             cut_tree(farmer_num - 11 + k);
         }
@@ -958,31 +1044,63 @@ void manage(){
         if (info.civilizationStage == CIVILIZATION_BRONZEAGE){
             now_stage = STAGE_SECOND;
         }
+        if (collect_final){
+            build(BUILDING_HOME, center_x, center_y, 2, 7, BUILD_HOUSE_WOOD);
+        }
+        build_finish();
     }
     if (now_stage == STAGE_SECOND){
         // 人口管理函数
         int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size());
         if (farmer_num >= 20){
-            // 6人浆果/农场，5人打猎，1人造房子，6人砍树，2人金矿
-            // 打猎五个人：2个金矿，3个石头
-            int k = 0;
-            if (collect_final){
-                farm(6);
+            if (count_building(BUILDING_HOME) == 12 && count_building(BUILDING_RANGE)){
+                // 这个时候木头已经快饱和了，这个时候急需黄金和石头
+                // 6人浆果/农场，5人打猎，1人造房子，3人砍树，3人金矿，2人石头
+                // 打猎五个人：2个金矿，3个石头
+                int k = 0;
+                if (collect_final){
+                    farm(6);
+                }else{
+                    collect_fruit(6);
+                }
+                if (hunt_final){
+                    k = 3;
+                }else{
+                    hunt_gazelle(5);
+                }
+                cut_tree(3);
+                dig_stone(2+k);
+                dig_gold(3+(k/2)*2);
             }else{
-                collect_fruit(6);
+                // 6人浆果/农场，5人打猎，1人造房子，5人砍树，2人金矿，1人石头
+                // 打猎五个人：2个金矿，3个石头
+                int k = 0;
+                if (collect_final){
+                    farm(6);
+                }else{
+                    collect_fruit(6);
+                }
+                if (hunt_final){
+                    k = 3;
+                }else{
+                    hunt_gazelle(5);
+                }
+                cut_tree(5);
+                dig_stone(1+k);
+                dig_gold(2+(k/2)*2);
             }
-            if (hunt_final){
-                k = 2;
-                dig_stone(3);
-            }else{
-                hunt_gazelle(5);
+        }
+        // 金矿升级，采石升级，农场升级
+        for (tagBuilding& building : info.buildings){
+            if (building.Type == BUILDING_MARKET){
+                if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_MARKET_GOLD_UPGRADE_FOOD && info.Wood >= BUILDING_MARKET_GOLD_UPGRADE_WOOD){
+                    ai.BuildingAction(building.SN, BUILDING_MARKET_GOLD_UPGRADE);
+                }
             }
-            cut_tree(6);
-            dig_gold(2+k);
         }
         defend();
         army_prepare();
-        // 靶场->
+        // 靶场->学院, 箭塔升级
         if (count_building2(BUILDING_RANGE) < 1){
             build(BUILDING_RANGE, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1, BUILD_RANGE_WOOD);
         }
@@ -999,6 +1117,7 @@ void manage(){
             }
         }
         build(BUILDING_HOME, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 2, 12, BUILD_HOUSE_WOOD);
+        build_finish();
     }
 }
 
