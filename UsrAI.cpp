@@ -425,11 +425,11 @@ void collect_fruit(int num){
             collect_final = 1;
         }
         if (!collectFarmer.empty()){
-            int i = -4, j = -4;
+            int i = 0;
             for (tagFarmer& farmer : collectFarmer){
                 if (farmer.NowState == HUMAN_STATE_IDLE){
-                    ai.HumanMove(farmer.SN, granary_x * 35.7 + i%8, granary_y * 35.7 + j%8);
-                    i++, j++;
+                    ai.HumanMove(farmer.SN, granary_x * 35.7 + (i%8) * 5, granary_y * 35.7 + (i%8) * 5);
+                    i++;
                 }
                 idleFarmer.push_back(farmer);
             }
@@ -597,6 +597,9 @@ void farm(int num){
         }
     }
 }
+void build_finish(){
+
+}
 
 // 防御函数
 void defend(){
@@ -676,7 +679,6 @@ void defend(){
                 if (my_map[tx][ty] != 0) continue;
                 if (find_distance(army.BlockDR, army.BlockUR, tx, ty) < 3) continue;
                 ai.HumanMove(army.SN, tx * 35.5, ty * 35.5);
-                break;
             }
         }
     }
@@ -951,10 +953,6 @@ void manage(){
                 market_x = building.BlockDR, markex_y = building.BlockUR;
                 ai.BuildingAction(building.SN, BUILDING_MARKET_WOOD_UPGRADE);
             }
-        }
-        // 先保证升级的建筑要求，再造房子
-        if (count_building(BUILDING_MARKET) == 1 && count_building(BUILDING_STABLE) == 1){
-            build(BUILDING_HOME, market_x, markex_y, 2, 12, BUILD_HOUSE_WOOD);
         }
         // 时代升级--进入下一个阶段
         if (info.civilizationStage == CIVILIZATION_BRONZEAGE){
