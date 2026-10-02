@@ -23,6 +23,7 @@ std::vector<tagFarmer>cutFarmer;
 std::vector<tagFarmer>stoneFarmer;
 std::vector<tagFarmer>goldFarmer;
 std::vector<tagFarmer>buildFarmer;
+std::vector<tagFarmer>farmFarmer;
 
 UsrAI ai;
 
@@ -595,7 +596,7 @@ void farm(int num){
     }
     if (count_building2(BUILDING_FARM) < farmer_num){
         for (int i = (int)collectFarmer.size() - 1; i >= 0; i--){
-            if (collectFarmer[i].NowState == HUMAN_STATE_IDLE && ((info.Wood >= BUILDING_FARM && count_building2(BUILDING_FARM) < 4) || info.Wood > 155)){
+            if (collectFarmer[i].NowState == HUMAN_STATE_IDLE && ((info.Wood >= BUILD_FARM_WOOD && count_building2(BUILDING_FARM) < 4) || info.Wood > 200)){
                 int farm_x, farm_y;
                 if (find_land(granary_x, granary_y, farm_x, farm_y, 3)){
                     ai.HumanBuild(collectFarmer[i].SN, BUILDING_FARM, farm_x, farm_y);
@@ -646,19 +647,20 @@ void build_finish(){
 
 int safe_x, safe_y;
 int priest_SN;
-// 保证祭司不离开防御塔函数
-bool priest_safe(tagArmy target){
-    int k = 0;
-    for (tagArmy& priest : info.armies){
-        if (priest.Sort == AT_PRIEST && priest.ConvertCooldown <= 0){
-            k = 4;
-            break;
+// 判断某个格子是否在某座已完工箭塔的保护圈内（radius 单位：格）
+bool in_tower_cover(int x, int y, int radius){
+    bool has_tower = false;
+    for (tagBuilding& building : info.buildings){
+        if (building.Type != BUILDING_ARROWTOWER) continue;
+        if (building.Percent < 100) continue;      // 与 defend 里箭塔的过滤条件一致
+        has_tower = true;
+        const int dx = x - building.BlockDR;
+        const int dy = y - building.BlockUR;
+        if (dx * dx + dy * dy <= radius * radius){
+            return true;
         }
     }
-    if (find_distance(target.BlockDR, target.BlockUR, safe_x, safe_y) <= 12 + k){
-        return true;
-    }
-    return false;
+    return !has_tower;   // 还没造出箭塔时不禁用治疗
 }
 // 抓远程单位
 static bool is_enemy_ranged(tagArmy enemy){
@@ -687,52 +689,57 @@ void defend(){
         }
     }// 优先保护祭司
     const int tower_r2 = (int)double(DIS_ARROWTOWER) * (int)double(DIS_ARROWTOWER);
-    // ① 箭塔 -- 优先进攻瞄准祭司单位
+    // ① 箭塔 -- 优先打瞄准祭司的敌人，找不到就退回打射程内最近的敌人
     for (tagBuilding& tower : info.buildings){
         if (tower.Type != BUILDING_ARROWTOWER) continue;
         if (tower.Percent < 100) continue;              // 没造完不能攻击
-        int target = -1;        // 视野内、射程内最近的敌人
-        int best_d2 = 0;
-        bool locked = false;    // 已经瞄准的敌人是否还在视野里
+        int prime = -1, prime_d2 = 0;          // 优先目标：正在打祭司的敌人
+        int fallback = -1, fallback_d2 = 0;    // 兜底目标：射程内最近的敌人
+        bool locked = false;                   // 已瞄准的敌人是否仍在射程内
         for (const tagArmy& enemy : info.enemy_armies){
-            if (enemy.SN == tower.Project) locked = true;
             const int dx = enemy.BlockDR - tower.BlockDR;
             const int dy = enemy.BlockUR - tower.BlockUR;
             const int d2 = dx * dx + dy * dy;
-            if (d2 <= tower_r2 && (target == -1 || d2 < best_d2)){
-                if (protect_priest == 1){
-                    if (enemy.WorkObjectSN == priest_SN && is_enemy_ranged(enemy)){
-                        target = enemy.SN;
-                        best_d2 = d2;
-                    }
-                }else if (protect_priest == 2){
-                    if (enemy.WorkObjectSN == priest_SN){
-                        target = enemy.SN;
-                        best_d2 = d2;
-                    }
-                }else{
-                    target = enemy.SN;
-                    best_d2 = d2;
+            if (enemy.SN == tower.Project && d2 <= tower_r2) locked = true;   // 只有还在射程内才算锁定
+            if (d2 > tower_r2) continue;                                      // 射程外不参与选择
+            if (fallback == -1 || d2 < fallback_d2){
+                fallback = enemy.SN;
+                fallback_d2 = d2;
+            }
+            if (enemy.WorkObjectSN == priest_SN &&
+                (protect_priest != 1 || is_enemy_ranged(enemy))){
+                if (prime == -1 || d2 < prime_d2){
+                    prime = enemy.SN;
+                    prime_d2 = d2;
                 }
             }
         }
-        if (locked) continue;                                  // 瞄准的那个还在视野里 -> 不换、不重下
+        if (locked) continue;                                  // 瞄准的那个还在射程内 -> 不换、不重下
+        int target = (prime != -1) ? prime : fallback;         // 优先目标不在射程内 -> 退回最近敌人
         if (target != -1) ai.HumanAction(tower.SN, target);    // 新锁定/换目标（会自动撤销旧关系）
-        else if (tower.Project != -1) ai.BuildingAction(tower.SN, 0);   // 目标已出视野 -> 撤销瞄准
+        else if (tower.Project != -1) ai.BuildingAction(tower.SN, 0);   // 目标已出射程 -> 撤销瞄准
     }
     // ② 军队：同样只遍历视野内的敌人；只在空闲时才下命令，避免打断已在执行的攻击 -- 优先进攻远程单位
     for (tagArmy& army : info.armies){
         if (army.NowState != HUMAN_STATE_IDLE) continue;
+        if (army.Sort == AT_PRIEST && army.ConvertCooldown > 0) continue;   // 休整期不下转化令
         int target = -1;
         int best_d2 = 4;
+        double best_score = 0;              // 祭司打分用
         for (const tagArmy& enemy : info.enemy_armies){
             const int dx = enemy.BlockDR - army.BlockDR;
             const int dy = enemy.BlockUR - army.BlockUR;
             const int d2 = dx * dx + dy * dy;
             if (army.Sort == AT_PRIEST){
-                if (target == -1 && priest_safe(enemy)){
+                // 以祭司自身为圆心、卡转化射程，只在射程内选目标（保证祭司原地起手、不追出去）
+                double dis = find_distance(army.BlockDR, army.BlockUR, enemy.BlockDR, enemy.BlockUR);
+                if (dis > double(DIS_PRIEST)) continue;
+                double score = -dis;
+                if (enemy.WorkObjectSN == army.SN) score += 100;   // 正在打祭司的最优先
+                if (is_enemy_ranged(enemy))        score += 30;    // 远程威胁次优先
+                if (target == -1 || score > best_score){
                     target = enemy.SN;
-                    best_d2 = d2;
+                    best_score = score;
                 }
             }else{
                 if (protect_priest == 1){
@@ -754,17 +761,26 @@ void defend(){
         }
         if (target != -1) ai.HumanAction(army.SN, target);
     }
-    // ③ 祭司：在脱战的时候给各兵种回血
+    // ③ 祭司：在脱战的时候给各兵种回血（治疗允许移动，但目标必须落在箭塔保护圈内）
     static int priest_x = 0, priest_y = 0;
     if (info.enemy_armies.empty()){
         for (tagArmy& priest : info.armies){
             if (priest.Sort == AT_PRIEST && priest.NowState == HUMAN_STATE_IDLE){
+                int heal_target = -1;
+                double heal_score = 0;
                 for (tagArmy& army : info.armies){
-                    if (army.Blood < army.MaxBlood && army.Sort != AT_PRIEST && priest_safe(army)){
-                        ai.HumanAction(priest.SN, army.SN);
-                        break;
+                    if (army.Sort == AT_PRIEST) continue;
+                    if (army.Blood >= army.MaxBlood) continue;
+                    if (!in_tower_cover(army.BlockDR, army.BlockUR, 6)) continue;   // 塔射程7 - 贴身1 = 6
+                    double dis = find_distance(priest.BlockDR, priest.BlockUR, army.BlockDR, army.BlockUR);
+                    double miss = 1.0 - double(army.Blood) / double(army.MaxBlood);
+                    double score = miss * 10.0 - dis;                               // 越残、越近越优先
+                    if (heal_target == -1 || score > heal_score){
+                        heal_target = army.SN;
+                        heal_score = score;
                     }
                 }
+                if (heal_target != -1) ai.HumanAction(priest.SN, heal_target);
                 priest_x = priest.BlockDR;
                 priest_y = priest.BlockUR;
                 break;
@@ -797,7 +813,7 @@ void defend(){
 static int explore_index = 0;          // 当前巡逻点下标
 static double explore_last_x = -1;     // 上一次下发的目标点
 static double explore_last_y = -1;
-static const double EXPLORE_RADIUS = 10.0;   // 10 个大格
+static const double EXPLORE_RADIUS = 9.0;   // 9 个大格
 // 8 个方向的单位向量（含对角）
 static const double DIR8[8][2] = {
     { 1,  0}, { 1,  1}, { 0,  1}, {-1,  1},
@@ -867,7 +883,7 @@ int arrow_allowed = 0;
 void dodge(){
     // 1. 找到两个箭塔之间的位置
     double base_x = center_x, base_y = center_y;  // 默认躲回主城
-    int x1 = center_x, y1 = center_y, x2 = center_x, y2 = center_y;
+    int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
     bool found = false;
     for (tagBuilding& building : info.buildings){
         if (building.Type == BUILDING_ARROWTOWER){
@@ -889,8 +905,10 @@ void dodge(){
         ai.DebugText("没有箭塔我跑什么跑");
         return;
     }  // 没有箭塔就别乱跑，或者直接躲回 center
-    base_x = (x1 + x2)/2.0 + 1;
-    base_y = (y1 + y2)/2.0 + 1;
+    if (!(!x1 && !x2 && !y1 && !y2)){
+        base_x = (x1 + x2)/2.0 + 1;
+        base_y = (y1 + y2)/2.0 + 1;
+    }
     safe_x = base_x;
     safe_y = base_y;
 
@@ -909,71 +927,42 @@ void dodge(){
     }
 }
 void army_prepare(){
-    // 保证升级的情况下造兵
-    int transit_flag = 0;
+    // 4个复合弓兵，4个骑兵，4个阔剑兵
     for (tagBuilding& building : info.buildings){
-        if (building.Type == BUILDING_CENTER){
-            if (building.Project == BUILDING_CENTER_UPGRADE && building.ProjectPercent > 0){
-                transit_flag = 1;
+        if (building.Type == BUILDING_RANGE){
+            int count = 0;
+            for (tagArmy& army : info.armies){
+                if (army.Sort == AT_COMPOSITE_BOWMAN){
+                    count++;
+                }
+            }
+            if (count < 4 && (building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_RANGE_CREATE_COMPOSITE_BOWMAN_FOOD && info.Gold >= BUILDING_RANGE_CREATE_COMPOSITE_BOWMAN_GOLD){
+                ai.BuildingAction(building.SN, BUILDING_RANGE_CREATE_COMPOSITE_BOWMAN);
+            }
+        }
+        if (building.Type == BUILDING_STABLE){
+            int count = 0;
+            for (tagArmy& army : info.armies){
+                if (army.Sort == AT_CAVALRY){
+                    count++;
+                }
+            }
+            if (count < 4 && (building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_STABLE_CREATE_CAVALRY_FOOD && info.Gold >= BUILDING_STABLE_CREATE_CAVALRY_GOLD){
+                ai.BuildingAction(building.SN, BUILDING_STABLE_CREATE_CAVALRY);
+            }
+        }
+        if (building.Type == BUILDING_ARMYCAMP){
+            int count = 0;
+            for (tagArmy& army : info.armies){
+                if (army.Sort == AT_BROADSWORDSMAN){
+                    count++;
+                }
+            }
+            if (count < 4 && (building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_ARMYCAMP_CREATE_BROADSWORD_FOOD && info.Gold >= BUILDING_ARMYCAMP_CREATE_BROADSWORD_GOLD){
+                ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_CREATE_BROADSWORD);
             }
         }
     }
-    if (info.Meat >= 660 || info.civilizationStage == CIVILIZATION_BRONZEAGE || transit_flag){
-        // 兵种管理
-        for (tagBuilding& building : info.buildings){
-            if (building.Type == BUILDING_ARMYCAMP){
-                // 先造两个棍棒兵
-                int count = 0;
-                for (tagArmy& army : info.armies){
-                    if (army.Sort == AT_SLINGER){
-                        count++;
-                    }
-                }
-                if (count < 2){
-                    if ((building.ProjectPercent >= 100 || building.ProjectPercent <= 0) && int(info.Human_Num) < info.Human_MaxNum){
-                        ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_CREATE_SLINGER);
-                    }
-                }
-            }
-            if (building.Type == BUILDING_STABLE){
-                // 再造两个骑兵
-                int count = 0;
-                for (tagArmy& army : info.armies){
-                    if (army.Sort == AT_SCOUT){
-                        count++;
-                    }
-                }
-                if (count < 2){
-                    if ((building.ProjectPercent >= 100 || building.ProjectPercent <= 0) && int(info.Human_Num) < info.Human_MaxNum){
-                        ai.BuildingAction(building.SN, BUILDING_STABLE_CREATE_SCOUT);
-                    }
-                }
-            }
-            if (building.Type == BUILDING_RANGE){
-                // 再造两个弓箭手
-                int count = 0;
-                for (tagArmy& army : info.armies){
-                    if (army.Sort == AT_BOWMAN){
-                        count++;
-                    }
-                }
-                if (count < 2){
-                    if ((building.ProjectPercent >= 100 || building.ProjectPercent <= 0) && int(info.Human_Num) < info.Human_MaxNum){
-                        ai.BuildingAction(building.SN, BUILDING_RANGE_CREATE_BOWMAN);
-                    }
-                }
-            }
-        }
-    }
-    if (info.civilizationStage == CIVILIZATION_BRONZEAGE && info.Gold >= BUILDING_ARMYCAMP_RESEARCH_LOGISTICS_GOLD && info.Meat >= BUILDING_ARMYCAMP_RESEARCH_LOGISTICS_FOOD){
-        // 升级兵种限制
-        for (tagBuilding& building : info.buildings){
-            if (building.Type == BUILDING_ARMYCAMP){
-                ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_RESEARCH_LOGISTICS);
-            }
-        }
-    }
-
 }
 
 
@@ -1074,7 +1063,7 @@ void manage(){
             build(BUILDING_ARMYCAMP, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1, BUILD_ARMYCAMP_WOOD);
         }
         if (count_building(BUILDING_ARMYCAMP) == 1 && count_building2(BUILDING_RANGE) < 1){
-            build(BUILDING_RANGE, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1, BUILD_RANGE_WOOD);
+            build(BUILDING_RANGE, safe_x, safe_y, 3, 1, BUILD_RANGE_WOOD);
         }
         for (tagBuilding& building : info.buildings){
             if (building.Type == BUILDING_MARKET && building.Percent >= 100 && info.Wood >= BUILDING_MARKET_WOOD_UPGRADE_WOOD && info.Meat >= BUILDING_MARKET_WOOD_UPGRADE_FOOD){
@@ -1097,61 +1086,83 @@ void manage(){
         if (farmer_num >= 20){
             if (count_building(BUILDING_HOME) == 12 && count_building(BUILDING_RANGE)){
                 // 这个时候木头已经快饱和了，这个时候急需黄金和石头
-                // 6人浆果/农场，5人打猎，1人造房子，3人砍树，5人金矿
+                // 6人浆果/农场，5人打猎，1人造房子，4人砍树，4人金矿
                 // 打猎五个人：2个金矿，3个农场
                 int k = 0;
-                if (collect_final){
-                    farm(6);
-                }else{
-                    collect_fruit(6);
-                }
                 if (hunt_final){
                     k = 3;
                 }else{
                     hunt_gazelle(5);
                 }
-                cut_tree(3);
-                dig_stone(2+k);
-                dig_gold(3+(k/2)*2);
+                if (collect_final){
+                    farm(6+k);
+                }else{
+                    collect_fruit(6);
+                }
+                cut_tree(4);
+                dig_gold(4+(k/2)*2);
             }else{
-                // 6人浆果/农场，5人打猎，1人造房子，5人砍树，2人金矿，1人石头
-                // 打猎五个人：2个金矿，3个石头
+                // 6人浆果/农场，5人打猎，1人造房子，5人砍树，3人金矿
+                // 打猎五个人：2个金矿，3个农场
                 int k = 0;
-                if (collect_final){
-                    farm(6);
-                }else{
-                    collect_fruit(6);
-                }
                 if (hunt_final){
                     k = 3;
                 }else{
                     hunt_gazelle(5);
+                }
+                if (collect_final){
+                    farm(6+k);
+                }else{
+                    collect_fruit(6);
                 }
                 cut_tree(5);
-                dig_stone(1+k);
-                dig_gold(2+(k/2)*2);
+                dig_gold(3+(k/2)*2);
             }
         }
-        // 金矿升级，采石升级，农场升级
+        int composite_bowman_count_ = 0;
+        for (tagArmy& army : info.armies){
+            if (army.Sort == AT_COMPOSITE_BOWMAN){
+                composite_bowman_count_++;
+            }
+        }
+        // 金矿升级，农场升级
         for (tagBuilding& building : info.buildings){
             if (building.Type == BUILDING_MARKET){
-                if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_MARKET_GOLD_UPGRADE_FOOD && info.Wood >= BUILDING_MARKET_GOLD_UPGRADE_WOOD){
+                if (composite_bowman_count_ >=2 && (building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_MARKET_GOLD_UPGRADE_FOOD && info.Wood >= BUILDING_MARKET_GOLD_UPGRADE_WOOD){
                     ai.BuildingAction(building.SN, BUILDING_MARKET_GOLD_UPGRADE);
                 }
             }
         }
-        // 靶场升级复合弓兵
+        // 靶场升级复合弓兵,调研升级,兵营升级阔剑兵
         for (tagBuilding& building : info.buildings){
             if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_FOOD && info.Wood >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_WOOD){
                 ai.BuildingAction(building.SN, BUILDING_RANGE_UPGRADE_COMPOSITE_BOW);
             }
         }
+        if (composite_bowman_count_ >= 1){
+            for (tagBuilding& building : info.buildings){
+                if (building.Type == BUILDING_ARMYCAMP){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_ARMYCAMP_UPGRADE_BROADSWORD_FOOD && info.Gold >= BUILDING_ARMYCAMP_UPGRADE_BROADSWORD_GOLD){
+                        ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_UPGRADE_BROADSWORD);
+                    }
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_ARMYCAMP_RESEARCH_LOGISTICS_FOOD && info.Gold >= BUILDING_ARMYCAMP_RESEARCH_LOGISTICS_GOLD){
+                        ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_RESEARCH_LOGISTICS);
+                    }
+                }
+                if (building.Type == BUILDING_MARKET){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_MARKET_WHEEL_UPGRADE_FOOD && info.Wood >= BUILDING_MARKET_WHEEL_UPGRADE_WOOD){
+                        ai.BuildingAction(building.SN, BUILDING_MARKET_WHEEL_UPGRADE);
+                    }
+                }
+            }
+        }
         defend();
-        // army_prepare();
+        dodge();
+        army_prepare();
         // 马厩->学院, 箭塔升级
-//        if (count_building2(BUILDING_RANGE) < 1){
-//            build(BUILDING_RANGE, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1, BUILD_RANGE_WOOD);
-//        }
+        if (count_building2(BUILDING_STABLE) < 1 && composite_bowman_count_ >= 1){
+            build(BUILDING_STABLE, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1, BUILD_STABLE_WOOD);
+        }
         // 造人计划：农民数量在20以内
         if ((farmer_num < 20) && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
             for (tagBuilding& building : info.buildings){
