@@ -190,6 +190,29 @@ int find_object(int x, int y, int type, int flag){
     }
     return aim_SN;
 }
+static std::unordered_map<int, int> recycle_wait;
+// 回收资源函数
+void recycle(tagFarmer farmer, int aim_sn){
+    auto it = recycle_wait.find(farmer.SN);
+    // 1) 第一次引入这个村民：先下令，计数从 0 开始
+    if (it == recycle_wait.end()){
+        ai.HumanAction(farmer.SN, aim_sn);
+        recycle_wait[farmer.SN] = 0;
+        return;
+    }
+
+    // 2) 命令已生效（目标就是它当前的工作对象），不再重复
+    if (farmer.WorkObjectSN == aim_sn){
+        it->second = 0;     // 重新开一个窗口，留着继续盯，以后被打断还能补发
+        return;
+    }
+
+    // 3) 还没生效：每帧 +1，满 20 帧补发一次并重新计数
+    if (++it->second >= 20){
+        ai.HumanAction(farmer.SN, aim_sn);
+        it->second = 0;
+    }
+}
 
 // 农民对齐函数
 void refreshOneList(std::vector<tagFarmer>& list){
@@ -273,12 +296,17 @@ void hunt_gazelle(int num){
         }
         if (!huntFarmer.empty()){
             for (tagFarmer& farmer : huntFarmer){   // 注意：遍历 huntFarmer
-//                if (farmer.NowState == HUMAN_STATE_IDLE){
-//                    ai.HumanAction(farmer.SN, stock_SN);
-//                }
-                idleFarmer.push_back(farmer);
+                if (farmer.Resource != 0){
+                    recycle(farmer, stock_SN);
+                }else{
+                    idleFarmer.push_back(farmer);
+                    huntFarmer.erase(
+                        std::remove_if(huntFarmer.begin(), huntFarmer.end(),
+                            [&farmer](const tagFarmer& f) { return f.SN == farmer.SN; }),
+                        huntFarmer.end()
+                    );
+                }
             }
-            huntFarmer.clear();
         }
         return;
     }
@@ -413,7 +441,6 @@ void collect_fruit(int num){
         }
     }
     int granary_SN = center_SN;
-    int granary_x = center_x, granary_y = center_y;
     for (tagBuilding& building : info.buildings){
         if (building.Type == BUILDING_GRANARY){
              granary_SN = building.SN;
@@ -425,19 +452,21 @@ void collect_fruit(int num){
             collect_final = 1;
         }
         if (!collectFarmer.empty()){
-            int i = 0;
             for (tagFarmer& farmer : collectFarmer){
-                if (farmer.NowState == HUMAN_STATE_IDLE){
-                    ai.HumanMove(farmer.SN, granary_x * 35.7 + (i%8) * 10, granary_y * 35.7 + (i%8) * 10);
-                    i++;
+                if (farmer.Resource != 0){
+                    recycle(farmer, granary_SN);
+                }else{
+                    idleFarmer.push_back(farmer);
+                    collectFarmer.erase(
+                        std::remove_if(collectFarmer.begin(), collectFarmer.end(),
+                            [&farmer](const tagFarmer& f) { return f.SN == farmer.SN; }),
+                        collectFarmer.end()
+                    );
                 }
-                idleFarmer.push_back(farmer);
             }
-            collectFarmer.clear();
         }
         return;
     }
-    int farmer_num = collectFarmer.size();
     while ((int)collectFarmer.size() < num && !idleFarmer.empty()){
         collectFarmer.push_back(idleFarmer.back());
         idleFarmer.pop_back();
@@ -566,7 +595,7 @@ void farm(int num){
     }
     if (count_building2(BUILDING_FARM) < farmer_num){
         for (int i = (int)collectFarmer.size() - 1; i >= 0; i--){
-            if (collectFarmer[i].NowState == HUMAN_STATE_IDLE && info.Wood >= BUILD_FARM_WOOD){
+            if (collectFarmer[i].NowState == HUMAN_STATE_IDLE && ((info.Wood >= BUILDING_FARM && count_building2(BUILDING_FARM) < 4) || info.Wood > 155)){
                 int farm_x, farm_y;
                 if (find_land(granary_x, granary_y, farm_x, farm_y, 3)){
                     ai.HumanBuild(collectFarmer[i].SN, BUILDING_FARM, farm_x, farm_y);
@@ -619,7 +648,14 @@ int safe_x, safe_y;
 int priest_SN;
 // 保证祭司不离开防御塔函数
 bool priest_safe(tagArmy target){
-    if (find_distance(target.BlockDR, target.BlockUR, safe_x, safe_y) < 5){
+    int k = 0;
+    for (tagArmy& priest : info.armies){
+        if (priest.Sort == AT_PRIEST && priest.ConvertCooldown <= 0){
+            k = 4;
+            break;
+        }
+    }
+    if (find_distance(target.BlockDR, target.BlockUR, safe_x, safe_y) <= 12 + k){
         return true;
     }
     return false;
@@ -663,18 +699,18 @@ void defend(){
             const int dx = enemy.BlockDR - tower.BlockDR;
             const int dy = enemy.BlockUR - tower.BlockUR;
             const int d2 = dx * dx + dy * dy;
-            if (protect_priest == 1){
-                if (d2 <= tower_r2 && (target == -1 || d2 < best_d2) && enemy.WorkObjectSN == priest_SN && is_enemy_ranged(enemy)){
-                    target = enemy.SN;
-                    best_d2 = d2;
-                }
-            }else if (protect_priest == 2){
-                if (d2 <= tower_r2 && (target == -1 || d2 < best_d2) && enemy.WorkObjectSN == priest_SN){
-                    target = enemy.SN;
-                    best_d2 = d2;
-                }
-            }else{
-                if (d2 <= tower_r2 && (target == -1 || d2 < best_d2)){
+            if (d2 <= tower_r2 && (target == -1 || d2 < best_d2)){
+                if (protect_priest == 1){
+                    if (enemy.WorkObjectSN == priest_SN && is_enemy_ranged(enemy)){
+                        target = enemy.SN;
+                        best_d2 = d2;
+                    }
+                }else if (protect_priest == 2){
+                    if (enemy.WorkObjectSN == priest_SN){
+                        target = enemy.SN;
+                        best_d2 = d2;
+                    }
+                }else{
                     target = enemy.SN;
                     best_d2 = d2;
                 }
@@ -761,7 +797,7 @@ void defend(){
 static int explore_index = 0;          // 当前巡逻点下标
 static double explore_last_x = -1;     // 上一次下发的目标点
 static double explore_last_y = -1;
-static const double EXPLORE_RADIUS = 7.0;   // 7 个大格
+static const double EXPLORE_RADIUS = 10.0;   // 10 个大格
 // 8 个方向的单位向量（含对角）
 static const double DIR8[8][2] = {
     { 1,  0}, { 1,  1}, { 0,  1}, {-1,  1},
@@ -953,18 +989,19 @@ void manage(){
                 }
             }
         }
+        build(BUILDING_HOME, center_x, center_y, 2, 5, BUILD_HOUSE_WOOD);
         // 人口管理函数
         int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size());
         if (farmer_num <= 9){
-            // 开局4个浆果，3个砍树，1个修房子
+            // 开局4个浆果，4个砍树，1个修房子
             collect_fruit(4);
-            cut_tree(3);
+            cut_tree(4);
         } else if (farmer_num <= 16){
             // 先修两个房子，房子修好之后6个浆果
             // 剩下的人打猎
             collect_fruit(6);
             cut_tree(3);
-            hunt_gazelle(farmer_num - 10);
+            hunt_gazelle(farmer_num - 9);
         } else {
             // 6人浆果/农场，5人打猎，1人造房子
             // 剩下的砍树，打猎的结束后：3个金子，2个砍树
@@ -988,7 +1025,6 @@ void manage(){
             }
             cut_tree(farmer_num - 11 + k);
         }
-        build(BUILDING_HOME, center_x, center_y, 2, 5, BUILD_HOUSE_WOOD);
         // 造人计划：农民数量在20以内
         if ((farmer_num < 20) && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
             for (tagBuilding& building : info.buildings){
@@ -1019,7 +1055,7 @@ void manage(){
                 }
             }
         }// 先造箭塔，用来挡住第一波进攻
-        if (arrow_allowed == 1 && count_building2(BUILDING_ARROWTOWER) == 1){
+        if (arrow_allowed == 1 && count_building2(BUILDING_ARROWTOWER) == 1 && count_building(BUILDING_HOME) >= 4){
             for (tagBuilding& building : info.buildings){
                 if (building.Type == BUILDING_ARROWTOWER && info.Stone >= BUILD_ARROWTOWER_STONE){
                     build(BUILDING_ARROWTOWER, building.BlockDR + 1, building.BlockUR + 1, 2, 2, 0);
@@ -1132,7 +1168,6 @@ void manage(){
         build_finish();
     }
 }
-
 void UsrAI::processData()
 {
     //DebugText(QString::number(center_x) + "," + QString::number(center_y));
