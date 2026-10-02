@@ -237,13 +237,14 @@ void refreshFarmerList(){
     refreshOneList(stoneFarmer);
     refreshOneList(goldFarmer);
     refreshOneList(buildFarmer);
+    refreshOneList(farmFarmer);
 
     // 2. 把新出现、不在任何列表里的农民加入 idleFarmer
     for (tagFarmer& farmer : info.farmers){
         bool found = false;
         std::vector<std::vector<tagFarmer>*> lists = {
             &idleFarmer, &huntFarmer, &collectFarmer,
-            &cutFarmer, &stoneFarmer, &goldFarmer, &buildFarmer
+            &cutFarmer, &stoneFarmer, &goldFarmer, &buildFarmer, &farmFarmer
         };
         for (auto* v : lists){
             for (auto& f : *v){
@@ -575,16 +576,16 @@ void build(int type, int aim_x, int aim_y, int k, int num, int wood){
 void farm(int num){
     //农场检测
     int farm_num = count_building(BUILDING_FARM);
-    int farmer_num = (int)collectFarmer.size();
-    while ((int)collectFarmer.size() < num && !idleFarmer.empty()){
-        collectFarmer.push_back(idleFarmer.back());
+    int farmer_num = (int)farmFarmer.size();
+    while ((int)farmFarmer.size() < num && !idleFarmer.empty()){
+        farmFarmer.push_back(idleFarmer.back());
         idleFarmer.pop_back();
     }
-    while ((int)collectFarmer.size() > num && !collectFarmer.empty()){
-        idleFarmer.push_back(collectFarmer.back());
-        collectFarmer.pop_back();
+    while ((int)farmFarmer.size() > num && !farmFarmer.empty()){
+        idleFarmer.push_back(farmFarmer.back());
+        farmFarmer.pop_back();
     }
-    if (collectFarmer.empty()) return;
+    if (farmFarmer.empty()) return;
     //农田不够 -- 造田(在谷仓附近)
     int granary_x, granary_y;
     for (tagBuilding& building : info.buildings){
@@ -595,26 +596,26 @@ void farm(int num){
         }
     }
     if (count_building2(BUILDING_FARM) < farmer_num){
-        for (int i = (int)collectFarmer.size() - 1; i >= 0; i--){
-            if (collectFarmer[i].NowState == HUMAN_STATE_IDLE && ((info.Wood >= BUILD_FARM_WOOD && count_building2(BUILDING_FARM) < 4) || info.Wood > 200)){
+        for (int i = (int)farmFarmer.size() - 1; i >= 0; i--){
+            if (farmFarmer[i].NowState == HUMAN_STATE_IDLE && ((info.Wood >= BUILD_FARM_WOOD && count_building2(BUILDING_FARM) < 4) || info.Wood > 140)){
                 int farm_x, farm_y;
                 if (find_land(granary_x, granary_y, farm_x, farm_y, 3)){
-                    ai.HumanBuild(collectFarmer[i].SN, BUILDING_FARM, farm_x, farm_y);
+                    ai.HumanBuild(farmFarmer[i].SN, BUILDING_FARM, farm_x, farm_y);
                     break;
                 }
             }
         }
     }
     // 给空闲农夫分配农场工作：每帧现场判定占用，不用 farm_used
-    int work_cnt = min(farm_num, (int)collectFarmer.size());
+    int work_cnt = min(farm_num, (int)farmFarmer.size());
     for (int i = 0; i < work_cnt; i++){
-        if (collectFarmer[i].NowState != HUMAN_STATE_IDLE) continue;
+        if (farmFarmer[i].NowState != HUMAN_STATE_IDLE) continue;
         for (tagBuilding& building : info.buildings){
             if (building.Type != BUILDING_FARM) continue;
             if (building.Percent < 100) continue;
             // 现场判定：这块田是否已被某个“有效占用”的农民盯上
             bool occupied = false;
-            for (tagHuman& farmer : collectFarmer){
+            for (tagHuman& farmer : farmFarmer){
                 if (farmer.WorkObjectSN != building.SN) continue;
                 // 状态有效 且 距离不算离谱，才算真占用
                 if (farmer.NowState != HUMAN_STATE_IDLE){
@@ -622,7 +623,7 @@ void farm(int num){
                 }
             }
             if (occupied) continue;
-            ai.HumanAction(collectFarmer[i].SN, building.SN);
+            ai.HumanAction(farmFarmer[i].SN, building.SN);
             break;
         }
     }
@@ -980,7 +981,7 @@ void manage(){
         }
         build(BUILDING_HOME, center_x, center_y, 2, 5, BUILD_HOUSE_WOOD);
         // 人口管理函数
-        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size());
+        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size() + farmFarmer.size());
         if (farmer_num <= 9){
             // 开局4个浆果，4个砍树，1个修房子
             collect_fruit(4);
@@ -1082,7 +1083,7 @@ void manage(){
     }
     if (now_stage == STAGE_SECOND){
         // 人口管理函数
-        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size());
+        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size() + farmFarmer.size());
         if (farmer_num >= 20){
             if (count_building(BUILDING_HOME) == 12 && count_building(BUILDING_RANGE)){
                 // 这个时候木头已经快饱和了，这个时候急需黄金和石头
