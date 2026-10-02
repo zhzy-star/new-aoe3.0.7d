@@ -602,6 +602,11 @@ void build_finish(){
         if (buildFarmer.front().NowState == HUMAN_STATE_IDLE){
             for (tagBuilding& building : info.buildings){
                 if (building.Percent < 100){
+                    for (tagFarmer farmer : info.farmers){
+                        if (farmer.WorkObjectSN == building.SN){
+                            continue;
+                        }
+                    }
                     ai.HumanAction(buildFarmer.front().SN, building.SN);
                     break;
                 }
@@ -962,23 +967,24 @@ void manage(){
             hunt_gazelle(farmer_num - 10);
         } else {
             // 6人浆果/农场，5人打猎，1人造房子
-            // 剩下的砍树，打猎的结束后：3个石头，2个砍树
+            // 剩下的砍树，打猎的结束后：3个金子，2个砍树
             int k = 0;
             if (collect_final){
-                farm(6);
+                if (count_building2(BUILDING_RANGE) < 1){
+                    cut_tree(3);
+                    dig_gold(3);
+                }else{
+                    farm(5);
+                    dig_gold(1);
+                }
             }else{
                 collect_fruit(6);
             }
             if (hunt_final){
                 k = 2;
-                dig_stone(3);
+                dig_gold(3);
             }else{
                 hunt_gazelle(5);
-                if (info.Stone < 30){
-                    dig_stone(1);
-                }else{
-                    dig_stone(0);
-                }
             }
             cut_tree(farmer_num - 11 + k);
         }
@@ -1022,17 +1028,17 @@ void manage(){
             }
         }
         defend();
-        army_prepare();
-        // 仓库->市场->兵营->马厩、升级伐木、在市场附近继续建房子
+//        army_prepare();
+        // 仓库->市场->兵营->靶场、升级伐木、在市场附近继续建房子
         int market_x, markex_y;
-        if (count_building(BUILDING_STOCK) == 2 && count_building2(BUILDING_MARKET) < 1){
+        if (count_building(BUILDING_ARROWTOWER) == 2 && count_building2(BUILDING_MARKET) < 1){
             build(BUILDING_MARKET, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1, BUILD_MARKET_WOOD);
-        }
+        } // 打算改成箭塔早好了就建市场
         if (count_building(BUILDING_MARKET) == 1 && count_building2(BUILDING_ARMYCAMP) < 1){
             build(BUILDING_ARMYCAMP, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1, BUILD_ARMYCAMP_WOOD);
         }
-        if (count_building(BUILDING_ARMYCAMP) == 1 && count_building2(BUILDING_STABLE) < 1){
-            build(BUILDING_STABLE, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1, BUILD_STABLE_WOOD);
+        if (count_building(BUILDING_ARMYCAMP) == 1 && count_building2(BUILDING_RANGE) < 1){
+            build(BUILDING_RANGE, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1, BUILD_RANGE_WOOD);
         }
         for (tagBuilding& building : info.buildings){
             if (building.Type == BUILDING_MARKET && building.Percent >= 100 && info.Wood >= BUILDING_MARKET_WOOD_UPGRADE_WOOD && info.Meat >= BUILDING_MARKET_WOOD_UPGRADE_FOOD){
@@ -1044,7 +1050,7 @@ void manage(){
         if (info.civilizationStage == CIVILIZATION_BRONZEAGE){
             now_stage = STAGE_SECOND;
         }
-        if (collect_final){
+        if (collect_final && count_building2(BUILDING_RANGE)){
             build(BUILDING_HOME, center_x, center_y, 2, 7, BUILD_HOUSE_WOOD);
         }
         build_finish();
@@ -1055,8 +1061,8 @@ void manage(){
         if (farmer_num >= 20){
             if (count_building(BUILDING_HOME) == 12 && count_building(BUILDING_RANGE)){
                 // 这个时候木头已经快饱和了，这个时候急需黄金和石头
-                // 6人浆果/农场，5人打猎，1人造房子，3人砍树，3人金矿，2人石头
-                // 打猎五个人：2个金矿，3个石头
+                // 6人浆果/农场，5人打猎，1人造房子，3人砍树，5人金矿
+                // 打猎五个人：2个金矿，3个农场
                 int k = 0;
                 if (collect_final){
                     farm(6);
@@ -1098,12 +1104,18 @@ void manage(){
                 }
             }
         }
-        defend();
-        army_prepare();
-        // 靶场->学院, 箭塔升级
-        if (count_building2(BUILDING_RANGE) < 1){
-            build(BUILDING_RANGE, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1, BUILD_RANGE_WOOD);
+        // 靶场升级复合弓兵
+        for (tagBuilding& building : info.buildings){
+            if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_FOOD && info.Wood >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_WOOD){
+                ai.BuildingAction(building.SN, BUILDING_RANGE_UPGRADE_COMPOSITE_BOW);
+            }
         }
+        defend();
+        // army_prepare();
+        // 马厩->学院, 箭塔升级
+//        if (count_building2(BUILDING_RANGE) < 1){
+//            build(BUILDING_RANGE, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1, BUILD_RANGE_WOOD);
+//        }
         // 造人计划：农民数量在20以内
         if ((farmer_num < 20) && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
             for (tagBuilding& building : info.buildings){
