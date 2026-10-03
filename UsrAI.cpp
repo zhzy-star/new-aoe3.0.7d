@@ -23,7 +23,6 @@ std::vector<tagFarmer>cutFarmer;
 std::vector<tagFarmer>stoneFarmer;
 std::vector<tagFarmer>goldFarmer;
 std::vector<tagFarmer>buildFarmer;
-std::vector<tagFarmer>farmFarmer;
 
 UsrAI ai;
 
@@ -237,14 +236,13 @@ void refreshFarmerList(){
     refreshOneList(stoneFarmer);
     refreshOneList(goldFarmer);
     refreshOneList(buildFarmer);
-    refreshOneList(farmFarmer);
 
     // 2. 把新出现、不在任何列表里的农民加入 idleFarmer
     for (tagFarmer& farmer : info.farmers){
         bool found = false;
         std::vector<std::vector<tagFarmer>*> lists = {
             &idleFarmer, &huntFarmer, &collectFarmer,
-            &cutFarmer, &stoneFarmer, &goldFarmer, &buildFarmer, &farmFarmer
+            &cutFarmer, &stoneFarmer, &goldFarmer, &buildFarmer
         };
         for (auto* v : lists){
             for (auto& f : *v){
@@ -259,6 +257,37 @@ void refreshFarmerList(){
 }
 
 // 农民动作函数
+// 记录所有羚羊尸体（Blood<=0），并取出其中"到其余所有尸体距离之和最小"的那具尸体位置
+// 返回 1 表示找到尸体，结果写入 (cx, cy)；返回 0 表示当前没有羚羊尸体，此时 (cx, cy) 保持不变
+int find_corpse_center(int& cx, int& cy){
+    std::vector<std::pair<int, int>> corpses;
+    for (tagResource& resource : info.resources){
+        if (resource.Type == RESOURCE_GAZELLE && resource.Blood <= 0){
+            corpses.push_back({resource.BlockDR, resource.BlockUR});
+        }
+    }
+    if (corpses.empty()){
+        return 0;
+    }
+    double best_sum = -1;
+    int best_x = corpses.front().first;
+    int best_y = corpses.front().second;
+    for (size_t i = 0; i < corpses.size(); i++){
+        double sum = 0;
+        for (size_t j = 0; j < corpses.size(); j++){
+            sum += find_distance(corpses[i].first, corpses[i].second,
+                                 corpses[j].first, corpses[j].second);
+        }
+        if (best_sum < 0 || sum < best_sum){
+            best_sum = sum;
+            best_x = corpses[i].first;
+            best_y = corpses[i].second;
+        }
+    }
+    cx = best_x;
+    cy = best_y;
+    return 1;
+}
 enum huntState{
     HUNT_IDLE,
     HUNT_MOVING,
@@ -270,7 +299,7 @@ huntState hunt_state = HUNT_IDLE;
 int hunt_target_sn = 0;
 int hunt_final = 0;
 void hunt_gazelle(int num){
-    if (num <= 0){
+    if (num < 0){
         return;
     }
     // 扫描羚羊
@@ -395,7 +424,10 @@ void hunt_gazelle(int num){
         int stock_num = count_building(BUILDING_STOCK);
         if (stock_num < 2){
             int stock_x = 0, stock_y = 0;
+            // 默认起点：记录到的羚羊位置
             int gazelle_x = gazelle->BlockDR, gazelle_y = gazelle->BlockUR;
+            // 取所有羚羊尸体中，到其余尸体距离之和最小的那具尸体，作为造仓库的起点
+            find_corpse_center(gazelle_x, gazelle_y);
             if (count_building2(BUILDING_STOCK) < 2){
                 if (find_land(gazelle_x, gazelle_y, stock_x, stock_y, 3) && info.Wood >= BUILD_STOCK_WOOD){
                     // 第一个猎手去建仓库（注意传 SN）
@@ -569,23 +601,41 @@ void build(int type, int aim_x, int aim_y, int k, int num, int wood){
                     ai.HumanBuild(farmer.SN, type, x, y);
                     break;
                 }
+                if (!find_land(aim_x, aim_y, x, y, k)){
+                    ai.DebugText("没空地");
+                }
             }
         }
+    }else{
+        ai.DebugText("没人造个鬼");
+    }
+}
+// 建造工保底：保证至少留 1 个专职建造工，避免建造工阵亡后 buildFarmer 变空、没人可派
+void keep_builder(){
+    if (!buildFarmer.empty()) return;
+    if (!idleFarmer.empty()){                 // 优先从空闲池补
+        buildFarmer.push_back(idleFarmer.back());
+        idleFarmer.pop_back();
+        return;
+    }
+    if ((int)goldFarmer.size() >= 2){          // 空闲池没人：从金矿池借 1 个，保留至少 1 个金矿的
+        buildFarmer.push_back(goldFarmer.back());
+        goldFarmer.pop_back();
     }
 }
 void farm(int num){
     //农场检测
     int farm_num = count_building(BUILDING_FARM);
-    int farmer_num = (int)farmFarmer.size();
-    while ((int)farmFarmer.size() < num && !idleFarmer.empty()){
-        farmFarmer.push_back(idleFarmer.back());
+    int farmer_num = (int)collectFarmer.size();
+    while ((int)collectFarmer.size() < num && !idleFarmer.empty()){
+        collectFarmer.push_back(idleFarmer.back());
         idleFarmer.pop_back();
     }
-    while ((int)farmFarmer.size() > num && !farmFarmer.empty()){
-        idleFarmer.push_back(farmFarmer.back());
-        farmFarmer.pop_back();
+    while ((int)collectFarmer.size() > num && !collectFarmer.empty()){
+        idleFarmer.push_back(collectFarmer.back());
+        collectFarmer.pop_back();
     }
-    if (farmFarmer.empty()) return;
+    if (collectFarmer.empty()) return;
     //农田不够 -- 造田(在谷仓附近)
     int granary_x, granary_y;
     for (tagBuilding& building : info.buildings){
@@ -596,26 +646,26 @@ void farm(int num){
         }
     }
     if (count_building2(BUILDING_FARM) < farmer_num){
-        for (int i = (int)farmFarmer.size() - 1; i >= 0; i--){
-            if (farmFarmer[i].NowState == HUMAN_STATE_IDLE && ((info.Wood >= BUILD_FARM_WOOD && count_building2(BUILDING_FARM) < 4) || info.Wood > 140)){
+        for (int i = (int)collectFarmer.size() - 1; i >= 0; i--){
+            if (collectFarmer[i].NowState == HUMAN_STATE_IDLE && ((info.Wood >= BUILD_FARM_WOOD && count_building2(BUILDING_FARM) < 4) || info.Wood > 140)){
                 int farm_x, farm_y;
                 if (find_land(granary_x, granary_y, farm_x, farm_y, 3)){
-                    ai.HumanBuild(farmFarmer[i].SN, BUILDING_FARM, farm_x, farm_y);
+                    ai.HumanBuild(collectFarmer[i].SN, BUILDING_FARM, farm_x, farm_y);
                     break;
                 }
             }
         }
     }
     // 给空闲农夫分配农场工作：每帧现场判定占用，不用 farm_used
-    int work_cnt = min(farm_num, (int)farmFarmer.size());
+    int work_cnt = min(farm_num, (int)collectFarmer.size());
     for (int i = 0; i < work_cnt; i++){
-        if (farmFarmer[i].NowState != HUMAN_STATE_IDLE) continue;
+        if (collectFarmer[i].NowState != HUMAN_STATE_IDLE) continue;
         for (tagBuilding& building : info.buildings){
             if (building.Type != BUILDING_FARM) continue;
             if (building.Percent < 100) continue;
             // 现场判定：这块田是否已被某个“有效占用”的农民盯上
             bool occupied = false;
-            for (tagHuman& farmer : farmFarmer){
+            for (tagHuman& farmer : collectFarmer){
                 if (farmer.WorkObjectSN != building.SN) continue;
                 // 状态有效 且 距离不算离谱，才算真占用
                 if (farmer.NowState != HUMAN_STATE_IDLE){
@@ -623,7 +673,7 @@ void farm(int num){
                 }
             }
             if (occupied) continue;
-            ai.HumanAction(farmFarmer[i].SN, building.SN);
+            ai.HumanAction(collectFarmer[i].SN, building.SN);
             break;
         }
     }
@@ -643,6 +693,29 @@ void build_finish(){
                 }
             }
         }
+    }
+}
+void resource_stock(int r_type, int b_type){
+    int flag = 0;
+    double d_min;
+    int r_x, r_y;
+    for (tagResource& resource : info.resources){
+        if (resource.Type == r_type){
+            r_x = resource.BlockDR, r_y = resource.BlockUR;
+            for (tagBuilding& building : info.buildings){
+                if (building.Type == b_type){
+                    double dd = sqrt((resource.BlockDR - building.BlockDR)*(resource.BlockDR - building.BlockDR) + (resource.BlockUR - building.BlockUR)*(resource.BlockUR - building.BlockUR));
+                    if (!flag || dd < d_min){
+                        d_min = dd;
+                        flag = 1;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    if (d_min > 8){
+        build(b_type, r_x, r_y, 3, count_building(b_type) + 1, 150);
     }
 }
 
@@ -928,7 +1001,7 @@ void dodge(){
     }
 }
 void army_prepare(){
-    // 4个复合弓兵，4个骑兵，4个阔剑兵
+    // 4个复合弓兵，4个骑兵，4个阔剑兵，4个战车弓箭兵，4个战车，4个方阵兵
     for (tagBuilding& building : info.buildings){
         if (building.Type == BUILDING_RANGE){
             int count = 0;
@@ -963,6 +1036,40 @@ void army_prepare(){
                 ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_CREATE_BROADSWORD);
             }
         }
+        if (building.Type == BUILDING_RANGE){
+            int count = 0;
+            for (tagArmy& army : info.armies){
+                if (army.Sort == AT_CHARIOT_ARCHER){
+                    count++;
+                }
+            }
+            if (count < 4 && (building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_RANGE_CREATE_CHARIOT_ARCHER_FOOD && info.Wood >= BUILDING_RANGE_CREATE_CHARIOT_ARCHER_WOOD){
+                ai.BuildingAction(building.SN, BUILDING_RANGE_CREATE_CHARIOT_ARCHER);
+            }
+        }
+        if (building.Type == BUILDING_STABLE){
+            int count = 0;
+            for (tagArmy& army : info.armies){
+                if (army.Sort == AT_CHARIOT){
+                    count++;
+                }
+            }
+            if (count < 4 && (building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_STABLE_CREATE_CHARIOT_FOOD && info.Wood >= BUILDING_STABLE_CREATE_CHARIOT_WOOD){
+                ai.BuildingAction(building.SN, BUILDING_STABLE_CREATE_CHARIOT);
+            }
+        }
+        if (building.Type == BUILDING_COLLAGE){
+            int count = 0;
+            for (tagArmy& army : info.armies){
+                if (army.Sort == AT_HOPLITE){
+                    count++;
+                }
+            }
+            if (count < 4 && (building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_COLLAGE_CREATE_HOPLITE_FOOD && info.Gold >= BUILDING_COLLAGE_CREATE_HOPLITE_GOLD){
+                ai.BuildingAction(building.SN, BUILDING_COLLAGE_CREATE_HOPLITE);
+            }
+        }
+
     }
 }
 
@@ -981,7 +1088,7 @@ void manage(){
         }
         build(BUILDING_HOME, center_x, center_y, 2, 5, BUILD_HOUSE_WOOD);
         // 人口管理函数
-        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size() + farmFarmer.size());
+        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size());
         if (farmer_num <= 9){
             // 开局4个浆果，4个砍树，1个修房子
             collect_fruit(4);
@@ -1058,10 +1165,16 @@ void manage(){
         // 仓库->市场->兵营->靶场、升级伐木、在市场附近继续建房子
         int market_x, markex_y;
         if (count_building(BUILDING_ARROWTOWER) == 2 && count_building2(BUILDING_MARKET) < 1){
-            build(BUILDING_MARKET, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1, BUILD_MARKET_WOOD);
+            keep_builder();
+            if (!buildFarmer.empty()){
+                build(BUILDING_MARKET, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1, BUILD_MARKET_WOOD);
+            }
         } // 打算改成箭塔早好了就建市场
         if (count_building(BUILDING_MARKET) == 1 && count_building2(BUILDING_ARMYCAMP) < 1){
-            build(BUILDING_ARMYCAMP, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1, BUILD_ARMYCAMP_WOOD);
+            keep_builder();
+            if (!buildFarmer.empty()){
+                build(BUILDING_ARMYCAMP, buildFarmer.front().BlockDR, buildFarmer.front().BlockUR, 3, 1, BUILD_ARMYCAMP_WOOD);
+            }
         }
         if (count_building(BUILDING_ARMYCAMP) == 1 && count_building2(BUILDING_RANGE) < 1){
             build(BUILDING_RANGE, safe_x, safe_y, 3, 1, BUILD_RANGE_WOOD);
@@ -1082,23 +1195,25 @@ void manage(){
         build_finish();
     }
     if (now_stage == STAGE_SECOND){
+        keep_builder();   // 先留好专职建造工，再给其它岗位分人
         // 人口管理函数
-        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size() + farmFarmer.size());
+        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size() + buildFarmer.size());
         if (farmer_num >= 20){
             if (count_building(BUILDING_HOME) == 12 && count_building(BUILDING_RANGE)){
-                // 这个时候木头已经快饱和了，这个时候急需黄金和石头
+                // 这个时候木头已经快饱和了
                 // 6人浆果/农场，5人打猎，1人造房子，4人砍树，4人金矿
                 // 打猎五个人：2个金矿，3个农场
                 int k = 0;
                 if (hunt_final){
                     k = 3;
+                    hunt_gazelle(0);
                 }else{
                     hunt_gazelle(5);
                 }
                 if (collect_final){
                     farm(6+k);
                 }else{
-                    collect_fruit(6);
+                    collect_fruit(6+k);
                 }
                 cut_tree(4);
                 dig_gold(4+(k/2)*2);
@@ -1114,11 +1229,14 @@ void manage(){
                 if (collect_final){
                     farm(6+k);
                 }else{
-                    collect_fruit(6);
+                    collect_fruit(6+k);
                 }
                 cut_tree(5);
                 dig_gold(3+(k/2)*2);
             }
+        }
+        if (!buildFarmer.empty()){
+            build(BUILDING_HOME, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 2, 7, BUILD_HOUSE_WOOD);
         }
         int composite_bowman_count_ = 0;
         for (tagArmy& army : info.armies){
@@ -1136,7 +1254,7 @@ void manage(){
         }
         // 靶场升级复合弓兵,调研升级,兵营升级阔剑兵
         for (tagBuilding& building : info.buildings){
-            if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_FOOD && info.Wood >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_WOOD){
+            if (building.Type == BUILDING_RANGE && (building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_FOOD && info.Wood >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_WOOD){
                 ai.BuildingAction(building.SN, BUILDING_RANGE_UPGRADE_COMPOSITE_BOW);
             }
         }
@@ -1161,8 +1279,11 @@ void manage(){
         dodge();
         army_prepare();
         // 马厩->学院, 箭塔升级
-        if (count_building2(BUILDING_STABLE) < 1 && composite_bowman_count_ >= 1){
+        if (count_building2(BUILDING_STABLE) < 1 && composite_bowman_count_ >= 1 && !buildFarmer.empty()){
             build(BUILDING_STABLE, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1, BUILD_STABLE_WOOD);
+        }
+        if (count_building(BUILDING_STABLE) >= 1 && count_building2(BUILDING_COLLAGE) && !buildFarmer.empty()){
+            build(BUILDING_COLLAGE, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1, BUILD_COLLAGE_WOOD);
         }
         // 造人计划：农民数量在20以内
         if ((farmer_num < 20) && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
@@ -1176,7 +1297,13 @@ void manage(){
                 }
             }
         }
-        build(BUILDING_HOME, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 2, 12, BUILD_HOUSE_WOOD);
+        if (composite_bowman_count_ >= 2){
+            if (!buildFarmer.empty()){
+                build(BUILDING_HOME, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 2, 12, BUILD_HOUSE_WOOD);
+            }
+            resource_stock(RESOURCE_BUSH, BUILDING_GRANARY);
+            resource_stock(RESOURCE_GOLD, BUILDING_STOCK);
+        }
         build_finish();
     }
 }
