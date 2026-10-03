@@ -1171,6 +1171,11 @@ void detect_wave(){
 
 }
 
+// 进攻
+void attack(){
+
+}
+
 // 阶段管理函数
 void manage(){
     if (now_stage == STAGE_FIRST){
@@ -1416,7 +1421,44 @@ void manage(){
         detect_wave();
     }
     if (now_stage == STAGE_THIRD){
-
+        keep_builder();   // 先留好专职建造工，再给其它岗位分人
+        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size() + buildFarmer.size());
+        if (farmer_num >= 20){
+            // 黄金很多
+            // 6人浆果/农场，5人打猎，1人造房子，5人砍树，3人金矿
+            // 打猎五个人：1人砍树，4个农场
+            int k = 0;
+            if (hunt_final){
+                k = 4;
+                hunt_gazelle(0);
+            }else{
+                hunt_gazelle(5);
+            }
+            if (collect_final){
+                farm(6+k);
+            }else{
+                collect_fruit(6+k);
+            }
+            cut_tree(4 + k/4);
+            dig_gold(3);
+        }
+        // 造人计划：农民数量在20以内
+        if ((farmer_num < 20) && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
+            for (tagBuilding& building : info.buildings){
+                if (building.Type == BUILDING_CENTER && (building.ProjectPercent <= 0 || building.ProjectPercent == 100)){
+                    ai.BuildingAction(building.SN, BUILDING_CENTER_CREATEFARMER);
+                    if (building.ProjectPercent == 0){
+                        ai.DebugText("当前人口:" + QString::number(info.Human_Num) + "  农民数量:" + QString::number(farmer_num));
+                    }
+                    break;
+                }
+            }
+        }
+        build_finish();
+        army_prepare();
+        if (int(info.Human_Num) >= 50){
+            attack();
+        }
     }
 }
 void UsrAI::processData()
