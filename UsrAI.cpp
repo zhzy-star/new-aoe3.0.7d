@@ -1086,7 +1086,7 @@ void dodge(){
 }
 void army_prepare(){
     int army_count = 0;
-    static army_num = 0;
+    static int army_num = 0;
     for (tagArmy& army : info.armies){
         army_count++;
     }
