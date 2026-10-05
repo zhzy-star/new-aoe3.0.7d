@@ -58,6 +58,7 @@ void mmap(){
             case BUILDING_GRANARY:
             case BUILDING_STABLE:
             case BUILDING_RANGE:
+            case BUILDING_COLLAGE:
                 k = 3;
                 break;
             case BUILDING_HOME:
@@ -1256,6 +1257,294 @@ void attack(){
     // 探索的时候由祭司作为主c，其他兵种围绕在他旁边，半径为10
     // 脱战时祭司回血，进攻时其他兵一起上
     // 探索的思路类似深度优先，但是以市镇中心作为起点，猜测市镇中心中心对称的地方为最终目的地
+
+    // ① 找祭司（留守家里回血）和探路队长（骑兵优先：跑得快、能扛）
+    tagArmy* priest = nullptr;
+    for (tagArmy& army : info.armies){
+        if (army.Sort == AT_PRIEST){
+            priest = &army;
+            priest_SN = army.SN;
+            break;
+        }
+    }
+    tagArmy* leader = nullptr;
+    const int LEADER_SORT[3] = {AT_CAVALRY, AT_CHARIOT, AT_SCOUT};   // 骑兵 -> 四马战车 -> 侦察兵
+    for (int i = 0; i < 3 && leader == nullptr; i++){
+        for (tagArmy& army : info.armies){
+            if (army.Sort == LEADER_SORT[i]){
+                leader = &army;
+                break;
+            }
+        }
+    }
+    if (leader == nullptr) leader = priest;      // 还没出骑兵，只能先让祭司顶一下
+
+    // 该格子能不能走：草原/浅滩，且没有建筑、资源挡路（我方单位允许借过）
+    auto walkable = [](int x, int y)->bool{
+        int t = (*info.theMap)[x][y].type;
+        if (t != MAPPATTERN_GRASS && t != MAPPATTERN_SHOAL) return false;
+        if (my_map[x][y] >= 100 && my_map[x][y] < 300)   return false;
+        return true;
+    };
+
+    // ② 最终目的地：猜敌方市镇中心在我方市镇中心关于地图中心的对称点上
+    static int aim_x = -1, aim_y = -1;
+    if (aim_x < 0){
+        aim_x = safe(MAP_L - 1 - center_x);
+        aim_y = safe(MAP_U - 1 - center_y);
+    }
+
+    // ③ 交战线：enemy_armies 带着一段时间的"见过就算看得见"记忆，
+    //    所以不能"有敌人就全军出击"，只有敌人真的凑到队长跟前才算进攻
+    const double ATTACK_R = 12.0;                 // 大约一个祭司视野，队伍前后拉不开
+    auto near_party = [&](int x, int y)->bool{
+        if (leader){
+            return find_distance(leader->BlockDR, leader->BlockUR, x, y) <= ATTACK_R;
+        }
+        for (tagArmy& army : info.armies){
+            if (find_distance(army.BlockDR, army.BlockUR, x, y) <= ATTACK_R) return true;
+        }
+        return false;
+    };
+    bool in_battle = false;
+    for (const tagArmy& enemy : info.enemy_armies){
+        if (near_party(enemy.BlockDR, enemy.BlockUR)){
+            in_battle = true;
+            break;
+        }
+    }
+
+    // ④ 打起来了 -> 其他兵种一起上，祭司在射程内负责转化
+    if (in_battle){
+        for (tagArmy& army : info.armies){
+            if (army.NowState != HUMAN_STATE_IDLE) continue;
+            if (army.Sort == AT_PRIEST && army.ConvertCooldown > 0) continue;   // 休整期不下转化令
+            int target = -1;
+            double best_score = 0;
+            if (army.Sort == AT_PRIEST){
+                // 祭司：以自身为圆心卡转化射程，优先转化正在打自己的、其次是远程敌人
+                for (const tagArmy& enemy : info.enemy_armies){
+                    double dis = find_distance(army.BlockDR, army.BlockUR, enemy.BlockDR, enemy.BlockUR);
+                    if (dis > double(DIS_PRIEST)) continue;
+                    double score = -dis;
+                    if (enemy.WorkObjectSN == army.SN) score += 100;
+                    if (is_enemy_ranged(enemy))        score += 30;
+                    if (target == -1 || score > best_score){
+                        target = enemy.SN;
+                        best_score = score;
+                    }
+                }
+            }else{
+                // 其它兵种：只打凑上来的那批，优先进攻正在打祭司的，其次远程，最后最近的
+                for (const tagArmy& enemy : info.enemy_armies){
+                    if (!near_party(enemy.BlockDR, enemy.BlockUR)) continue;
+                    const int dx = enemy.BlockDR - army.BlockDR;
+                    const int dy = enemy.BlockUR - army.BlockUR;
+                    double score = -double(dx * dx + dy * dy);
+                    if (enemy.WorkObjectSN == priest_SN) score += 200;   // 谁打主c先打谁
+                    if (is_enemy_ranged(enemy))          score += 50;
+                    if (target == -1 || score > best_score){
+                        target = enemy.SN;
+                        best_score = score;
+                    }
+                }
+            }
+            if (target != -1) ai.HumanAction(army.SN, target);
+        }
+        return;
+    }
+
+    // ⑤ 脱战：祭司待在家里（离家远就先走回去），到家后给身边残血的队友回血
+    if (priest && priest->NowState == HUMAN_STATE_IDLE){
+        int hx = safe_x, hy = safe_y;      // 家：dodge() 算出来的两塔之间安全点
+        if (hx <= 0 && hy <= 0){ hx = center_x; hy = center_y; }
+        if (!walkable(hx, hy)){            // 家那格被建筑占着，就找旁边的空地
+            bool found = false;
+            for (int r = 1; r <= 4 && !found; r++){
+                for (int dx = -r; dx <= r && !found; dx++){
+                    for (int dy = -r; dy <= r; dy++){
+                        if (abs(dx) != r && abs(dy) != r) continue;
+                        int tx = safe(hx + dx), ty = safe(hy + dy);
+                        if (walkable(tx, ty)){ hx = tx; hy = ty; found = true; break; }
+                    }
+                }
+            }
+        }
+        if (find_distance(priest->BlockDR, priest->BlockUR, hx, hy) > 4){
+            ai.HumanMove(priest->SN, (hx + 0.5) * 35.5, (hy + 0.5) * 35.5);   // 回家
+        }else{
+            int heal_target = -1;
+            double heal_score = 0;
+            for (tagArmy& army : info.armies){
+                if (army.Sort == AT_PRIEST) continue;
+                if (army.Blood >= army.MaxBlood) continue;
+                double dis = find_distance(priest->BlockDR, priest->BlockUR, army.BlockDR, army.BlockUR);
+                if (dis > double(DIS_PRIEST)) continue;
+                double miss = 1.0 - double(army.Blood) / double(army.MaxBlood);
+                double score = miss * 10.0 - dis;                    // 越残、越近越优先
+                if (heal_target == -1 || score > heal_score){
+                    heal_target = army.SN;
+                    heal_score = score;
+                }
+            }
+            if (heal_target != -1) ai.HumanAction(priest->SN, heal_target);
+        }
+    }
+
+    // ⑥ 摸到敌方建筑 -> 除祭司外全军拆家（祭司留在后面回血）
+    //    同样只看队伍跟前的目标，不然会隔着大半张地图去啃对面的老家
+    bool in_assault = false;
+    for (const tagBuilding& building : info.enemy_buildings){
+        if (near_party(building.BlockDR, building.BlockUR)){
+            in_assault = true;
+            break;
+        }
+    }
+    if (in_assault){
+        for (tagArmy& army : info.armies){
+            if (army.Sort == AT_PRIEST) continue;
+            if (army.NowState != HUMAN_STATE_IDLE) continue;
+            int target = -1;
+            double best_dis = 0;
+            for (const tagBuilding& building : info.enemy_buildings){
+                double dis = find_distance(army.BlockDR, army.BlockUR, building.BlockDR, building.BlockUR);
+                if (target == -1 || dis < best_dis){
+                    target = building.SN;
+                    best_dis = dis;
+                }
+            }
+            if (target != -1) ai.HumanAction(army.SN, target);
+        }
+        return;
+    }
+
+    // ⑦ 脱战：其他兵种跟着队长，站成一个半径 10 的护卫圈（人多了就再围一圈）
+    if (leader){
+        const int dx8[8] = { 1,  1,  0, -1, -1, -1,  0,  1};
+        const int dy8[8] = { 0,  1,  1,  1,  0, -1, -1, -1};
+        int idx = 0;
+        for (tagArmy& army : info.armies){
+            if (&army == leader) continue;          // 队长自己不用跟
+            if (army.Sort == AT_PRIEST) continue;   // 祭司留在家，不跟队
+            if (army.NowState != HUMAN_STATE_IDLE){ idx++; continue; }
+            int r = int(EXPLORE_RADIUS) - (idx / 8) * 3;         // 第几圈就往里缩几格
+            if (r < 1) r = 1;
+            int tx = safe(leader->BlockDR + dx8[idx % 8] * r);
+            int ty = safe(leader->BlockUR + dy8[idx % 8] * r);
+            idx++;
+            if (!walkable(tx, ty)) continue;                      // 站位不可用就不挤过去
+            if (find_distance(army.BlockDR, army.BlockUR, tx, ty) < 5) continue;   // 已经到位
+            ai.HumanMove(army.SN, (tx + 0.5) * 35.5, (ty + 0.5) * 35.5);          // 走格中心，避免卡在两格交界
+        }
+    }
+
+    // ⑧ 队长（骑兵）探路：一段一段朝目的地走，每段先定落脚点再直接过去（步长拉长，不逐格挪）。
+    //    目标点默认就是市镇中心的中心对称点（猜的敌方老家）；
+    //    每走一段停下来等后面的队伍跟上，直线被挡住时才换个落脚点绕开。
+    if (leader && leader->NowState == HUMAN_STATE_IDLE){
+        static int wp_x = -1, wp_y = -1;      // 当前落脚点（<0 表示没有，直接奔目的地）
+        static int wait_cnt = 0;              // 等队伍等了多少帧
+        static int stuck = 0;                 // 连着多少帧没挪窝
+        static int last_bx = -1, last_by = -1;
+        const int STEP = 10;                  // 每段步长（格）
+        const int GATHER_R = 16;              // 队友落在队长身后多远算掉队
+
+        int bx = leader->BlockDR;
+        int by = leader->BlockUR;
+        if (bx == last_bx && by == last_by){
+            stuck++;
+        }else{
+            stuck = 0;
+            last_bx = bx;
+            last_by = by;
+        }
+
+        // 两点之间是不是一路都能走（沿线采样，免得选到河对岸/林子那头的落脚点）
+        auto line_ok = [&](int x0, int y0, int x1, int y1)->bool{
+            int n = abs(x1 - x0);
+            if (abs(y1 - y0) > n) n = abs(y1 - y0);
+            if (n == 0) return walkable(x0, y0);
+            for (int i = 0; i <= n; i++){
+                int px = safe(x0 + (x1 - x0) * i / n);
+                int py = safe(y0 + (y1 - y0) * i / n);
+                if (!walkable(px, py)) return false;
+            }
+            return true;
+        };
+
+        bool at_aim = (abs(bx - aim_x) <= 2 && abs(by - aim_y) <= 2);
+        bool at_wp  = (wp_x >= 0 && abs(bx - wp_x) <= 2 && abs(by - wp_y) <= 2);
+        bool hold = false;                    // 队伍没跟上，先站着等
+        bool pick_wp = false;
+        if (at_aim){
+            wp_x = wp_y = -1;                 // 到目的地了，原地等敌人
+        }else if (wp_x < 0 || at_wp){
+            int behind = 0;                   // 有多少队友还掉在后面
+            for (tagArmy& army : info.armies){
+                if (&army == leader) continue;
+                if (army.Sort == AT_PRIEST) continue;
+                if (find_distance(army.BlockDR, army.BlockUR, bx, by) > GATHER_R) behind++;
+            }
+            if (behind > 0 && wait_cnt < 60){
+                hold = true;                  // 等队伍跟上（最多等 60 帧，免得被卡住的兵拖死）
+                wait_cnt++;
+            }else{
+                wait_cnt = 0;
+                pick_wp = true;               // 队伍齐了，定下一段的落脚点
+            }
+        }else if (stuck > 30){
+            pick_wp = true;                   // 直线撞死了 -> 换个落脚点绕过去
+            stuck = 0;
+        }
+        // 在朝目的地的方向上定落脚点（顺手把挡路的绕开）
+        if (pick_wp){
+            double vx = double(aim_x - bx), vy = double(aim_y - by);
+            double vlen = sqrt(vx * vx + vy * vy);
+            if (vlen > 0.001){ vx /= vlen; vy /= vlen; }
+            const double ANG[13] = {0, 15, -15, 30, -30, 45, -45, 60, -60, 90, -90, 135, -135};
+            int cand_x = -1, cand_y = -1;
+            double best_dis = 0;
+            for (int a = 0; a < 13; a++){
+                double rad = ANG[a] * 3.14159265 / 180.0;
+                double dx = vx * cos(rad) - vy * sin(rad);
+                double dy = vx * sin(rad) + vy * cos(rad);
+                int tx = safe(bx + int(dx * STEP));
+                int ty = safe(by + int(dy * STEP));
+                if (!line_ok(bx, by, tx, ty)) continue;
+                double dis = find_distance(tx, ty, aim_x, aim_y);
+                if (cand_x < 0 || dis < best_dis){
+                    cand_x = tx;
+                    cand_y = ty;
+                    best_dis = dis;
+                }
+            }
+            if (cand_x < 0){                      // 附近实在没处绕：先挪一小步离开死角
+                for (int r = 2; r <= 4 && cand_x < 0; r++){
+                    for (int ddx = -r; ddx <= r && cand_x < 0; ddx++){
+                        for (int ddy = -r; ddy <= r; ddy++){
+                            if (abs(ddx) != r && abs(ddy) != r) continue;
+                            int tx = safe(bx + ddx), ty = safe(by + ddy);
+                            if (!walkable(tx, ty)) continue;
+                            cand_x = tx;
+                            cand_y = ty;
+                            break;
+                        }
+                    }
+                }
+            }
+            wp_x = cand_x;
+            wp_y = cand_y;
+            stuck = 0;
+        }
+
+        if (!hold){
+            int go_x = (wp_x >= 0) ? wp_x : aim_x;
+            int go_y = (wp_y >= 0) ? wp_y : aim_y;
+            if (!(abs(bx - go_x) <= 1 && abs(by - go_y) <= 1)){
+                ai.HumanMove(leader->SN, (go_x + 0.5) * 35.5, (go_y + 0.5) * 35.5);
+            }
+        }
+    }
 }
 
 // 阶段管理函数
@@ -1272,7 +1561,7 @@ void manage(){
         }
         build(BUILDING_HOME, center_x, center_y, 2, 5, BUILD_HOUSE_WOOD);
         // 人口管理函数
-        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size());
+        int farmer_num = int(info.farmers.size()) - 1;
         if (farmer_num <= 9){
             // 开局4个浆果，4个砍树，1个修房子
             collect_fruit(4);
@@ -1381,15 +1670,15 @@ void manage(){
     if (now_stage == STAGE_SECOND){
         keep_builder();   // 先留好专职建造工，再给其它岗位分人
         // 人口管理函数
-        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size() + buildFarmer.size());
-        if (farmer_num >= 20){
-            if (info.Gold>= 400){
+        int farmer_num = int(info.farmers.size()) - 1;
+         if (1){
+            if (info.Gold>= 300){
                 // 黄金很多
                 // 6人浆果/农场，5人打猎，1人造房子，5人砍树，3人金矿
-                // 打猎五个人：1人砍树，4个农场
+                // 打猎五个人：2人砍树，3个农场
                 int k = 0;
                 if (hunt_final){
-                    k = 4;
+                    k = 3;
                     hunt_gazelle(0);
                 }else{
                     hunt_gazelle(5);
@@ -1399,8 +1688,8 @@ void manage(){
                 }else{
                     collect_fruit(6+k);
                 }
-                cut_tree(4 + k/4);
-                dig_gold(3);
+                cut_tree(5 + k*2/3);
+                dig_gold(2);
             }else{
                 // 6人浆果/农场，5人打猎，1人造房子，5人砍树，3人金矿
                 // 打猎五个人：2个金矿，3个农场
@@ -1430,7 +1719,7 @@ void manage(){
             }
         }
         // 金矿升级，农场升级
-        if (composite_bowman_count_ >= 2){
+        if (composite_bowman_count_ >= 3){
             for (tagBuilding& building : info.buildings){
                 if (building.Type == BUILDING_MARKET){
                     if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_MARKET_GOLD_UPGRADE_FOOD && info.Wood >= BUILDING_MARKET_GOLD_UPGRADE_WOOD){
@@ -1451,7 +1740,7 @@ void manage(){
                 ai.BuildingAction(building.SN, BUILDING_RANGE_UPGRADE_COMPOSITE_BOW);
             }
         }
-        if (composite_bowman_count_ >= 1){
+        if (composite_bowman_count_ >= 2){
             for (tagBuilding& building : info.buildings){
                 if (building.Type == BUILDING_ARMYCAMP){
                     if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_ARMYCAMP_UPGRADE_BROADSWORD_FOOD && info.Gold >= BUILDING_ARMYCAMP_UPGRADE_BROADSWORD_GOLD){
@@ -1490,9 +1779,9 @@ void manage(){
                 }
             }
         }
-        if (composite_bowman_count_ >= 2){
+        if (composite_bowman_count_ >= 2 && count_building(BUILDING_STABLE) >= 1 && count_building(BUILDING_COLLAGE) >= 1){
             if (!buildFarmer.empty()){
-                build(BUILDING_HOME, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 2, 12, BUILD_HOUSE_WOOD);
+                build(BUILDING_HOME, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 2, 13, BUILD_HOUSE_WOOD);
             }
             if (!collect_final){
                 resource_stock(RESOURCE_BUSH, BUILDING_GRANARY);
@@ -1504,14 +1793,14 @@ void manage(){
     }
     if (now_stage == STAGE_THIRD){
         keep_builder();   // 先留好专职建造工，再给其它岗位分人
-        int farmer_num = int(idleFarmer.size() + collectFarmer.size() + huntFarmer.size() + cutFarmer.size() + stoneFarmer.size() + goldFarmer.size() + buildFarmer.size());
+        int farmer_num = int(info.farmers.size()) - 1;
         if (farmer_num >= 20){
             // 黄金很多
             // 6人浆果/农场，5人打猎，1人造房子，5人砍树，3人金矿
-            // 打猎五个人：1人砍树，4个农场
+            // 打猎五个人：2人砍树，3个农场
             int k = 0;
             if (hunt_final){
-                k = 4;
+                k = 3;
                 hunt_gazelle(0);
             }else{
                 hunt_gazelle(5);
@@ -1521,8 +1810,8 @@ void manage(){
             }else{
                 collect_fruit(6+k);
             }
-            cut_tree(4 + k/4);
-            dig_gold(3);
+            cut_tree(5 + k*2/3);
+            dig_gold(2);
         }
         // 造人计划：农民数量在20以内
         if ((farmer_num < 20) && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
@@ -1540,6 +1829,9 @@ void manage(){
         army_prepare();
         if (int(info.Human_Num) >= 50){
             attack();
+        }
+        if (!buildFarmer.empty()){
+            build(BUILDING_HOME, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 2, 13, BUILD_HOUSE_WOOD);
         }
     }
 }
