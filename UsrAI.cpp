@@ -2139,13 +2139,7 @@ void detect_wave(){
     }
 }
 
-// 进攻
 void attack(){
-    // 探索的时候由祭司作为主c，其他兵种围绕在他旁边，半径为10
-    // 脱战时祭司回血，进攻时其他兵一起上
-    // 探索的思路类似深度优先，但是以市镇中心作为起点，猜测市镇中心中心对称的地方为最终目的地
-
-    // ① 找祭司（留守家里回血）和探路队长（视野优先：弓兵看得远，能提前发现地形和目标）
     tagArmy* priest = nullptr;
     for (tagArmy& army : info.armies){
         if (army.Sort == AT_PRIEST){
@@ -2154,9 +2148,6 @@ void attack(){
             break;
         }
     }
-    // 探路单位全场只锁一个：选出 SN 之后就一直是它（除非它死了）。
-    // 以前每帧都重新挑"视野最高的那个"，新弓兵一出厂队长就换人，
-    // 队伍一会儿围着这个、一会儿围着那个 —— 现在不会了。
     tagArmy* leader = nullptr;
     static int scout_sn = -1;
     for (tagArmy& army : info.armies){
@@ -2166,7 +2157,6 @@ void attack(){
         }
     }
     if (leader == nullptr){
-        // 视野从高到低：复合弓(9) / 战车弓(9) / 升级弓(8) / 弓箭手(7)，再退到骑兵、战车、侦察兵
         const int LEADER_SORT[7] = {AT_COMPOSITE_BOWMAN, AT_CHARIOT_ARCHER, AT_IMPROVED,
                                     AT_BOWMAN, AT_CAVALRY, AT_CHARIOT, AT_SCOUT};
         for (int i = 0; i < 7 && leader == nullptr; i++){
@@ -2179,19 +2169,15 @@ void attack(){
             }
         }
     }
-    if (leader == nullptr) leader = priest;      // 连弓兵都没有，只能先让祭司顶一下（这种情况不锁定 SN）
+    if (leader == nullptr) leader = priest;
 
-    // ② 探路方向：aim = 市镇中心的中心对称点（猜的敌方老家），
-    //    只作为"该往哪边推进"的打分参考，不再预生成四个象限的角点队列。
     static int aim_x = -1, aim_y = -1;
     if (aim_x < 0){
-        aim_x = safe(MAP_L - 1 - center_x);
-        aim_y = safe(MAP_U - 1 - center_y);
+        aim_x = (center_x < 50) ? (MAP_L - 1) : 0;
+        aim_y = (center_y < 50) ? (MAP_U - 1) : 0;
     }
+    static bool explore_center_done = false;
 
-    // ②' 最终目标检测：探路过程中一旦看到敌方建筑或敌方军队，就把它的位置锁成 dd_x/dd_y。
-    //     锁定之后就不再挑探路目标了，全队直接压向这个点。建筑优先（那才是胜负手），
-    //     没看到建筑才退而用看到的敌军位置。
     static int dd_x = -1, dd_y = -1;
     if (dd_x < 0){
         int fx = leader ? leader->BlockDR : center_x;
@@ -2212,17 +2198,13 @@ void attack(){
         }
     }
 
-    // ③ 交战线：enemy_armies 带着一段时间的"见过就算看得见"记忆，
-    //    所以不能"有敌人就全军出击"，只有敌人真的凑到队长跟前才算进攻
-    // 发现敌情后先按仓库状态机和人口规模集结。集结完成前不让原有交战、拆家
-    // 命令提前触发；没有敌情时继续执行下面原封不动的队长探路逻辑。
     bool rally_waiting = false;
     if (stock_advance && (int)info.armies.size() >= ASSAULT_MIN_ARMY &&
         last_enemy_contact_x >= 0){
         rally_waiting = !gather_army() && !assault_started;
     }
 
-    const double ATTACK_R = 12.0;                 // 大约一个祭司视野，队伍前后拉不开
+    const double ATTACK_R = 12.0;
     auto near_party = [&](int x, int y)->bool{
         if (leader){
             return find_distance(leader->BlockDR, leader->BlockUR, x, y) <= ATTACK_R;
@@ -2240,13 +2222,10 @@ void attack(){
         }
     }
 
-    // ④ 打起来了 -> 全体集火同一个目标（伤害集中、先秒一个），祭司单独处理（见 ⑤）
     if (rally_waiting) return;
     if (assault_started && run_skirmisher(leader)) return;
 
     if (in_battle){
-        // 集火目标：正在打祭司的最优先，其次远程，最后离队长最近的；
-        // 只要它还活着、还在队伍跟前就一直打它，不每帧换目标（换来换去等于没集火）
         static int focus_sn = -1;
         bool focus_ok = false;
         for (const tagArmy& enemy : info.enemy_armies){
@@ -2263,7 +2242,7 @@ void attack(){
             for (const tagArmy& enemy : info.enemy_armies){
                 if (!near_party(enemy.BlockDR, enemy.BlockUR)) continue;
                 double score = -find_distance(from_x, from_y, enemy.BlockDR, enemy.BlockUR);
-                if (enemy.WorkObjectSN == priest_SN) score += 200;   // 谁打祭司先集火谁
+                if (enemy.WorkObjectSN == priest_SN) score += 200;
                 if (is_enemy_ranged(enemy))          score += 50;
                 if (focus_sn == -1 || score > best_score){
                     focus_sn = enemy.SN;
@@ -2273,20 +2252,17 @@ void attack(){
         }
         if (focus_sn != -1){
             for (tagArmy& army : info.armies){
-                if (army.Sort == AT_PRIEST) continue;               // 祭司放到 ⑤ 里单独处理
+                if (army.Sort == AT_PRIEST) continue;
                 if (army.NowState != HUMAN_STATE_IDLE) continue;
-                ai.HumanAction(army.SN, focus_sn);                  // 所有人同一个目标
+                ai.HumanAction(army.SN, focus_sn);
             }
         }
     }
 
-    // ⑤ 祭司：血 > 60 就加入战队、走在队伍最后面（负责转化）；
-    //    血 ≤ 60（或没队长）就回家待着——走 priest_guard()：躲箭塔背后 / 塔没了回市镇中心 / 脱战回血
     if (in_battle) focus_enemy_siege(leader);
 
     if (priest && leader && leader != priest && priest->Blood > 60){
         if (priest->NowState == HUMAN_STATE_IDLE){
-            // 5.1 射程内有敌人且不在休整期 -> 转化
             int convert_target = -1;
             double best_score = 0;
             if (priest->ConvertCooldown <= 0){
@@ -2294,8 +2270,8 @@ void attack(){
                     double dis = find_distance(priest->BlockDR, priest->BlockUR, enemy.BlockDR, enemy.BlockUR);
                     if (dis > double(DIS_PRIEST)) continue;
                     double score = -dis;
-                    if (enemy.WorkObjectSN == priest->SN) score += 100;   // 正在打自己的最优先
-                    if (is_enemy_ranged(enemy))            score += 30;
+                    if (enemy.WorkObjectSN == priest->SN) score += 100;
+                    if (is_enemy_ranged(enemy)) score += 30;
                     if (convert_target == -1 || score > best_score){
                         convert_target = enemy.SN;
                         best_score = score;
@@ -2305,8 +2281,6 @@ void attack(){
             if (convert_target != -1){
                 ai.HumanAction(priest->SN, convert_target);
             }else{
-                // 5.2 站位：背对"队长最近的敌人"（没敌人在附近就背对 aim）站到队长后面 REAR 格，
-                //     也就是队伍最后面，不跟其他人挤在前面
                 double bx = 1.0, by = 0.0;
                 int fx = -1, fy = -1;
                 double fbest = 0;
@@ -2340,7 +2314,6 @@ void attack(){
                 if (find_distance(priest->BlockDR, priest->BlockUR, hx, hy) > 3){
                     ai.HumanMove(priest->SN, (hx + 0.5) * 35.5, (hy + 0.5) * 35.5);
                 }else{
-                    // 5.3 站到位了：身边没有敌人（脱战）才给残血队友回血
                     bool foe_near = false;
                     for (const tagArmy& enemy : info.enemy_armies){
                         if (find_distance(priest->BlockDR, priest->BlockUR, enemy.BlockDR, enemy.BlockUR) <= 18.0){
@@ -2373,19 +2346,14 @@ void attack(){
         priest_guard();      // 血少 / 没有队长 -> 回家、躲塔、脱战回血那套
     }
 
-    // 在原有祭司处理之后追加优先级：投石车、高血量单位、普通远程单位。
     priest_priority_convert(priest);
     maintain_priest_guard(priest, leader);
     if (in_battle) pinpoint_enemy_siege(leader);
 
     if (in_battle) return;     // 打起来了就只打仗，不再走拆家/护卫/探路
 
-    // 仓库科技没升完之前不主动进攻（上面 ④ 的还手和 ⑤ 的祭司守卫照常）；
-    // stock_advance 由 army_prepare() 里的仓库状态机在五个模块全升满时置 1
     if (!stock_advance) return;
 
-    // ⑥ 摸到敌方建筑 -> 除祭司外全军拆家（祭司留在后面回血）
-    //    同样只看队伍跟前的目标，不然会隔着大半张地图去啃对面的老家
     bool in_assault = false;
     for (const tagBuilding& building : info.enemy_buildings){
         if (near_party(building.BlockDR, building.BlockUR)){
@@ -2395,7 +2363,6 @@ void attack(){
     }
     if (in_assault){
         pinpoint_enemy_siege(leader);
-        // 拆家也一样集火：所有人先拆同一座，拆掉再换下一座
         static int focus_b = -1;
         bool focus_ok = false;
         for (const tagBuilding& b : info.enemy_buildings){
@@ -2428,41 +2395,29 @@ void attack(){
         return;
     }
 
-    // ⑦ 脱战：其他兵种跟着队长，站成一个半径 10 的护卫圈（人多了就再围一圈）
     if (leader){
-        const int dx8[8] = { 1,  1,  0, -1, -1, -1,  0,  1};
-        const int dy8[8] = { 0,  1,  1,  1,  0, -1, -1, -1};
-        int idx = 0;
+        const int center_goal_x = safe(MAP_L - 1 - center_x);
+        const int center_goal_y = safe(MAP_U - 1 - center_y);
+        const int edge_goal_x = (center_x < 50) ? (MAP_L - 1) : 0;
+        const int edge_goal_y = (center_y < 50) ? (MAP_U - 1) : 0;
+        const int follow_x = (dd_x >= 0) ? dd_x :
+            (explore_center_done ? edge_goal_x : center_goal_x);
+        const int follow_y = (dd_y >= 0) ? dd_y :
+            (explore_center_done ? edge_goal_y : center_goal_y);
         for (tagArmy& army : info.armies){
-            if (&army == leader) continue;          // 队长自己不用跟
-            if (army.Sort == AT_PRIEST) continue;   // 祭司留在家，不跟队
-            if (army.NowState != HUMAN_STATE_IDLE){ idx++; continue; }
-            int r = int(EXPLORE_RADIUS) - (idx / 8) * 3;         // 第几圈就往里缩几格
-            if (r < 1) r = 1;
-            int tx = safe(leader->BlockDR + dx8[idx % 8] * r);
-            int ty = safe(leader->BlockUR + dy8[idx % 8] * r);
-            idx++;
-            // 这里也**不再检查目标格是否探索过**：以前未探索格一律判 false，
-            // 队友就永远不跟随、只有队长一个人在跑。绕路交给引擎寻路。
-            if (find_distance(army.BlockDR, army.BlockUR, tx, ty) < 5) continue;   // 已经到位
-            ai.HumanMove(army.SN, (tx + 0.5) * 35.5, (ty + 0.5) * 35.5);          // 走格中心，避免卡在两格交界
+            if (&army == leader || army.Sort == AT_PRIEST) continue;
+            if (army.NowState != HUMAN_STATE_IDLE) continue;
+            if (find_distance(army.BlockDR, army.BlockUR, follow_x, follow_y) < 4) continue;
+            ai.HumanMove(army.SN, (follow_x + 0.5) * 35.5,
+                         (follow_y + 0.5) * 35.5);
         }
     }
 
-    // ⑧ 队长（弓兵，视野高）探路：
-    //    · 候选目标 = 四个地图角点 + 所有已知资源点（树木、矿石、浆果、猎物…）。
-    //      资源本身就是合法目的地，不要求那一格是"空地"；
-    //    · 不再检查沿途"这格见过没有"，也不自己算绕路：目标格直接丢给引擎的 A*，
-    //      引擎手上有完整地形，怎么绕由它决定；
-    //    · 不做"到点"判定：队长块坐标连续 STAY_LIMIT 帧没变化（走到了 / 被挡住 / 没路）
-    //      就认为这个目标结束，换下一个；
-    //    · 一旦 ②' 锁定了 dd（看到敌方建筑/军队），探路立即结束，队长只朝 dd 走。
     if (leader){
-        static int tgt_x = -1, tgt_y = -1;      // 当前目标格
-        static int stay_cnt = 0;                // 队长在原地待了多少帧
-        static int last_bx = -1, last_by = -1;  // 上一帧队长所在格
-        static std::set<int> failed;            // 最近去不成的目标，避免来回抖
-        const int STAY_LIMIT = 40;              // 连续这么多帧没挪窝就换目标
+        static int tgt_x = -1, tgt_y = -1;
+        static int stay_cnt = 0;
+        static int last_bx = -1, last_by = -1;
+        const int STAY_LIMIT = 40;
 
         int bx = leader->BlockDR;
         int by = leader->BlockUR;
@@ -2474,10 +2429,16 @@ void attack(){
             last_by = by;
         }
 
+        if (dd_x < 0 && !explore_center_done &&
+            find_distance(bx, by, safe(MAP_L - 1 - center_x),
+                          safe(MAP_U - 1 - center_y)) <= 4.0){
+            explore_center_done = true;
+            tgt_x = -1;
+            tgt_y = -1;
+            stay_cnt = STAY_LIMIT;
+        }
+
         if (dd_x >= 0){
-            // ★ 目标已锁定：探路结束，队长只朝 dd 走。
-            //   走到了 / 被挡住了都表现为"站着不动"，隔 STAY_LIMIT 帧再下一次指令，
-            //   让引擎重新算一条路（可能绕过去了，也可能就是过不去）。
             if (tgt_x != dd_x || tgt_y != dd_y){
                 tgt_x = dd_x;
                 tgt_y = dd_y;
@@ -2490,48 +2451,18 @@ void attack(){
             }
         }
         else if (tgt_x < 0 || stay_cnt >= STAY_LIMIT){
-            // 人没到就放弃了 -> 记下来，别下一帧又挑回同一个点
-            if (tgt_x >= 0 && find_distance(bx, by, tgt_x, tgt_y) > 3){
-                failed.insert(tgt_x * 1000 + tgt_y);
-            }
-            if (failed.size() > 32) failed.clear();   // 卡太久就重新放开所有目标
-
-            // —— 选下一个目标 ——
-            int best_x = -1, best_y = -1;
-            double best_score = -1e18;
-            double to_aim = find_distance(bx, by, aim_x, aim_y);
-            auto consider = [&](int cx, int cy){
-                if (cx < 0 || cy < 0 || cx >= MAP_L || cy >= MAP_U) return;
-                if (cx == tgt_x && cy == tgt_y) return;          // 不原地打转
-                if (failed.count(cx * 1000 + cy)) return;
-                double d_me = find_distance(bx, by, cx, cy);
-                if (d_me < 4) return;                            // 太近，去了也没意义
-                // 越能朝 aim（敌方老家）推进越好，同时别舍近求远
-                double score = (to_aim - find_distance(cx, cy, aim_x, aim_y)) * 2.0
-                             - d_me * 0.5;
-                if (score > best_score){
-                    best_score = score;
-                    best_x = cx;
-                    best_y = cy;
-                }
-            };
-            // 候选一：地图四个角（离 aim 最近的那个角会自然排在最前）
-            const int vx[4] = {0, 0, MAP_L - 1, MAP_L - 1};
-            const int vy[4] = {0, MAP_U - 1, 0, MAP_U - 1};
-            for (int c = 0; c < 4; c++) consider(vx[c], vy[c]);
-            // 候选二：所有已知资源点（树木、矿石、浆果、猎物…）
-            for (tagResource& r : info.resources) consider(r.BlockDR, r.BlockUR);
-
-            if (best_x < 0){
-                failed.clear();                 // 全被拉黑了，清空重来
-                tgt_x = tgt_y = -1;
-            }else{
-                tgt_x = best_x;
-                tgt_y = best_y;
-                stay_cnt = 0;
-                ai.DebugText("队长去探路: " + QString::number(tgt_x) + "," + QString::number(tgt_y));
-                ai.HumanMove(leader->SN, (tgt_x + 0.5) * 35.5, (tgt_y + 0.5) * 35.5);
-            }
+            const int center_goal_x = safe(MAP_L - 1 - center_x);
+            const int center_goal_y = safe(MAP_U - 1 - center_y);
+            const int edge_goal_x = (center_x < 50) ? (MAP_L - 1) : 0;
+            const int edge_goal_y = (center_y < 50) ? (MAP_U - 1) : 0;
+            const int explore_goal_x = explore_center_done ? edge_goal_x : center_goal_x;
+            const int explore_goal_y = explore_center_done ? edge_goal_y : center_goal_y;
+            tgt_x = explore_goal_x;
+            tgt_y = explore_goal_y;
+            stay_cnt = 0;
+            ai.DebugText("队长直达探路边缘: " + QString::number(tgt_x) + "," + QString::number(tgt_y));
+            ai.HumanMove(leader->SN, (tgt_x + 0.5) * 35.5,
+                         (tgt_y + 0.5) * 35.5);
         }
     }
 }
