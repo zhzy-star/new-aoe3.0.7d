@@ -833,11 +833,14 @@ static bool is_enemy_ranged(tagArmy enemy){
     }
 }
 
-// 某格能不能走：草原/浅滩，且没有建筑、资源挡路（我方单位允许借过）
+// 某格能不能走：只要不是海、没有建筑/资源挡路就算能走。
+// 注意：这里**不再要求"这一格已经探索过"**。以前要求 GRASS/SHOAL 时，
+// 未探索格（MAPPATTERN_UNKNOWN）会被当成墙，等于让 AI 只能在自己走过的路上打转。
+// 真正的绕路交给引擎的 A*（引擎手上有完整地形），AI 只负责选点。
 static bool can_pass(int x, int y){
     int t = (*info.theMap)[x][y].type;
-    if (t != MAPPATTERN_GRASS && t != MAPPATTERN_SHOAL) return false;
-    if (my_map[x][y] >= 100 && my_map[x][y] < 300)     return false;
+    if (t == MAPPATTERN_OCEAN) return false;            // 海/河：不能走
+    if (my_map[x][y] >= 100 && my_map[x][y] < 300) return false;   // 建筑/资源占格
     return true;
 }
 
@@ -1114,13 +1117,29 @@ void get_explore_point(int idx, double& px, double& py){
     px = safe(center_x + DIR8[idx][0] * EXPLORE_RADIUS);
     py = safe(center_y + DIR8[idx][1] * EXPLORE_RADIUS);
 }
-// 走访资源用的状态：这一轮已经走到的资源 SN / 当前目标 / 卡死检测
-static std::set<int> visit_done;        // 这一轮已经走到的资源 SN
-static int visit_target_sn = -1;        // 当前要去的资源 SN
+// 走访资源用的状态：资源按 VISIT_CLUSTER_STEP 分块，每块只取"左上角、右上角"两个走访点
+static const int VISIT_CLUSTER_STEP = 12;   // 资源分块大小（≈祭司视野；嫌慢就调大，别超过视野太多）
+static std::set<int> visit_done;        // 这一轮已经走到的走访点，key = 格子*2 + 角（0=左上, 1=右上）
+static int visit_target_key = -1;       // 当前要去的走访点
 static double visit_stuck_x = -1;       // 上一帧祭司所在格（卡死检测）
 static double visit_stuck_y = -1;
 static int visit_stuck_cnt = 0;
-// 祭司探路（两个思路合成）：优先挨个走访看得见的资源；一个都没得走访时，退回原来的 8 方向巡逻
+// 走访点 key -> 格子坐标（0=格子左上角，1=格子右上角）
+void visit_corner(int key, int steps_x, int& x, int& y){
+    int cell = key / 2, corner = key % 2;
+    int cx = cell % steps_x, cy = cell / steps_x;
+    x = cx * VISIT_CLUSTER_STEP + (corner ? VISIT_CLUSTER_STEP - 1 : 0);
+    y = cy * VISIT_CLUSTER_STEP;
+    if (x > MAP_L - 1) x = MAP_L - 1;
+    if (y > MAP_U - 1) y = MAP_U - 1;
+    if (can_pass(x, y)) return;              // 角上就是海/被占，就沿这条上边找个能站的格
+    int x0 = cx * VISIT_CLUSTER_STEP;
+    for (int k = 0; k < VISIT_CLUSTER_STEP; k++){
+        int nx = min(MAP_L - 1, x0 + k);
+        if (can_pass(nx, y)){ x = nx; return; }
+    }
+}
+// 祭司探路（两个思路合成）：优先按片走访看得见的资源；一个都没得走访时，退回原来的 8 方向巡逻
 void explore(){
     // 1. 找祭司
     tagArmy* flamen = nullptr;
@@ -1135,39 +1154,50 @@ void explore(){
 
     double tx = -1, ty = -1;
 
-    // 2. 挑一个还没走访过的资源（一轮走完就清空记录重来，这一轮新探到的资源会被带上）
-    if ((int)visit_done.size() >= (int)info.resources.size()){
-        visit_done.clear();
-        visit_target_sn = -1;
-    }
-    tagResource* target = nullptr;
+    // 2. 候选走访点：每群资源（按 VISIT_CLUSTER_STEP 分块）只取左上角、右上角两个点
+    int steps_x = (MAP_L + VISIT_CLUSTER_STEP - 1) / VISIT_CLUSTER_STEP;
+    int steps_y = (MAP_U + VISIT_CLUSTER_STEP - 1) / VISIT_CLUSTER_STEP;
+    std::set<int> cand;
     for (tagResource& resource : info.resources){
-        if (resource.SN == visit_target_sn){
-            target = &resource;
-            break;
-        }
+        int cx = min(steps_x - 1, max(0, resource.BlockDR / VISIT_CLUSTER_STEP));
+        int cy = min(steps_y - 1, max(0, resource.BlockUR / VISIT_CLUSTER_STEP));
+        int cell = cy * steps_x + cx;
+        cand.insert(cell * 2);        // 左上角
+        cand.insert(cell * 2 + 1);    // 右上角
     }
-    if (target == nullptr){
+    for (auto it = visit_done.begin(); it != visit_done.end(); ){   // 清掉已经不属于候选的旧记录
+        if (cand.count(*it)) ++it;
+        else it = visit_done.erase(it);
+    }
+    if (!cand.empty() && (int)visit_done.size() >= (int)cand.size()){
+        visit_done.clear();           // 一轮走完 -> 重新开始（这一轮新探到的资源会被带上）
+        visit_target_key = -1;
+    }
+    if (visit_target_key >= 0 && !cand.count(visit_target_key)) visit_target_key = -1;   // 目标没了
+    if (visit_target_key < 0){
         double best = -1;
-        for (tagResource& resource : info.resources){
-            if (visit_done.count(resource.SN)) continue;
-            double d = find_distance(flamen->BlockDR, flamen->BlockUR, resource.BlockDR, resource.BlockUR);
+        for (int key : cand){
+            if (visit_done.count(key)) continue;
+            int cx = 0, cy = 0;
+            visit_corner(key, steps_x, cx, cy);
+            double d = find_distance(flamen->BlockDR, flamen->BlockUR, cx, cy);
             if (best < 0 || d < best){
                 best = d;
-                target = &resource;
+                visit_target_key = key;
             }
         }
-        if (target != nullptr){
-            visit_target_sn = target->SN;
+        if (visit_target_key >= 0){
             explore_last_x = -1;      // 换目标了，强制重新下发
             explore_last_y = -1;
         }
     }
 
-    if (target != nullptr){
-        // 2.1 走访资源：走到就记下来，下一帧自动挑下一个
-        tx = target->BlockDR;
-        ty = target->BlockUR;
+    if (visit_target_key >= 0){
+        // 2.1 走访这个资源角：走到就记下来，下一帧自动挑下一个
+        int vx = 0, vy = 0;
+        visit_corner(visit_target_key, steps_x, vx, vy);
+        tx = vx;
+        ty = vy;
         if (fabs(flamen->BlockDR - visit_stuck_x) < 0.5 && fabs(flamen->BlockUR - visit_stuck_y) < 0.5){
             visit_stuck_cnt++;
         }else{
@@ -1176,14 +1206,14 @@ void explore(){
             visit_stuck_y = flamen->BlockUR;
         }
         if (visit_stuck_cnt >= 12){       // 连着十几帧没挪窝（资源在海对面/被围住）-> 当作走到过，换下一个
-            visit_done.insert(visit_target_sn);
-            visit_target_sn = -1;
+            visit_done.insert(visit_target_key);
+            visit_target_key = -1;
             visit_stuck_cnt = 0;
             return;
         }
         if (find_distance(flamen->BlockDR, flamen->BlockUR, tx, ty) <= 3){
-            visit_done.insert(target->SN);
-            visit_target_sn = -1;
+            visit_done.insert(visit_target_key);
+            visit_target_key = -1;
             visit_stuck_cnt = 0;
             return;
         }
@@ -1191,7 +1221,8 @@ void explore(){
         // 2.2 没有可走访的资源 -> 原来的 8 方向巡逻
         get_explore_point(explore_index, tx, ty);
         int tries = 0;
-        while (((*info.theMap)[int(tx)][int(ty)].type != MAPPATTERN_GRASS || my_map[(int)tx][(int)ty] != 0) && tries < 8){
+        // 同样不要求"这格已经探索过"：只要不是海、没有建筑/资源占格就行
+        while (!can_pass(safe(int(tx)), safe(int(ty))) && tries < 8){
             explore_index = (explore_index + 1) % 8;
             get_explore_point(explore_index, tx, ty);
             tries++;
@@ -1434,7 +1465,7 @@ void attack(){
     // 脱战时祭司回血，进攻时其他兵一起上
     // 探索的思路类似深度优先，但是以市镇中心作为起点，猜测市镇中心中心对称的地方为最终目的地
 
-    // ① 找祭司（留守家里回血）和探路队长（骑兵优先：跑得快、能扛）
+    // ① 找祭司（留守家里回血）和探路队长（视野优先：弓兵看得远，能提前发现地形和目标）
     tagArmy* priest = nullptr;
     for (tagArmy& army : info.armies){
         if (army.Sort == AT_PRIEST){
@@ -1444,8 +1475,10 @@ void attack(){
         }
     }
     tagArmy* leader = nullptr;
-    const int LEADER_SORT[3] = {AT_CAVALRY, AT_CHARIOT, AT_SCOUT};   // 骑兵 -> 四马战车 -> 侦察兵
-    for (int i = 0; i < 3 && leader == nullptr; i++){
+    // 视野从高到低：复合弓(9) / 战车弓(9) / 升级弓(8) / 弓箭手(7)，再退到骑兵、战车、侦察兵
+    const int LEADER_SORT[7] = {AT_COMPOSITE_BOWMAN, AT_CHARIOT_ARCHER, AT_IMPROVED,
+                                AT_BOWMAN, AT_CAVALRY, AT_CHARIOT, AT_SCOUT};
+    for (int i = 0; i < 7 && leader == nullptr; i++){
         for (tagArmy& army : info.armies){
             if (army.Sort == LEADER_SORT[i]){
                 leader = &army;
@@ -1453,53 +1486,14 @@ void attack(){
             }
         }
     }
-    if (leader == nullptr) leader = priest;      // 还没出骑兵，只能先让祭司顶一下
+    if (leader == nullptr) leader = priest;      // 连弓兵都没有，只能先让祭司顶一下
 
-    // （能不能走统一用 can_pass()，见文件上方）
-
-    // ② 探路目标点：以 aim（市镇中心的中心对称点，猜的敌方老家）当原点把地图分成四个象限，
-    //    每个象限取最远的地图顶点（四个角），再按"离家由近到远"排队。
-    //    这样四个顶点正好覆盖四个象限，而且每次都是朝远离市镇中心的方向推进。
+    // ② 探路方向：aim = 市镇中心的中心对称点（猜的敌方老家），
+    //    只作为"该往哪边推进"的打分参考，不再预生成四个象限的角点队列。
     static int aim_x = -1, aim_y = -1;
-    static int wp_list[4][2];
-    static int wp_cnt = 0;
     if (aim_x < 0){
         aim_x = safe(MAP_L - 1 - center_x);
         aim_y = safe(MAP_U - 1 - center_y);
-    }
-    if (wp_cnt == 0){
-        const int vx[4] = {0, 0, MAP_L - 1, MAP_L - 1};
-        const int vy[4] = {0, MAP_U - 1, 0, MAP_U - 1};
-        for (int sx = -1; sx <= 1; sx += 2){                 // 四个象限
-            for (int sy = -1; sy <= 1; sy += 2){
-                int best = -1;
-                double best_dis = 0;
-                for (int c = 0; c < 4; c++){
-                    int qx = (vx[c] >= aim_x) ? 1 : -1;      // 顶点落在 aim 的哪个象限
-                    int qy = (vy[c] >= aim_y) ? 1 : -1;
-                    if (qx != sx || qy != sy) continue;
-                    double d = find_distance(vx[c], vy[c], center_x, center_y);
-                    if (best < 0 || d > best_dis){ best = c; best_dis = d; }   // 该象限里离家最远的顶点
-                }
-                if (best >= 0 && wp_cnt < 4){
-                    wp_list[wp_cnt][0] = vx[best];
-                    wp_list[wp_cnt][1] = vy[best];
-                    wp_cnt++;
-                }
-            }
-        }
-        for (int i = 0; i < wp_cnt - 1; i++){                // 离家由近到远排序
-            for (int j = 0; j < wp_cnt - 1 - i; j++){
-                if (find_distance(wp_list[j][0], wp_list[j][1], center_x, center_y) >
-                    find_distance(wp_list[j + 1][0], wp_list[j + 1][1], center_x, center_y)){
-                    int tx = wp_list[j][0], ty = wp_list[j][1];
-                    wp_list[j][0] = wp_list[j + 1][0];
-                    wp_list[j][1] = wp_list[j + 1][1];
-                    wp_list[j + 1][0] = tx;
-                    wp_list[j + 1][1] = ty;
-                }
-            }
-        }
     }
 
     // ③ 交战线：enemy_armies 带着一段时间的"见过就算看得见"记忆，
@@ -1622,144 +1616,79 @@ void attack(){
             int tx = safe(leader->BlockDR + dx8[idx % 8] * r);
             int ty = safe(leader->BlockUR + dy8[idx % 8] * r);
             idx++;
-            if (!can_pass(tx, ty)) continue;                      // 站位不可用就不挤过去
+            // 这里也**不再检查目标格是否探索过**：以前未探索格一律判 false，
+            // 队友就永远不跟随、只有队长一个人在跑。绕路交给引擎寻路。
             if (find_distance(army.BlockDR, army.BlockUR, tx, ty) < 5) continue;   // 已经到位
             ai.HumanMove(army.SN, (tx + 0.5) * 35.5, (ty + 0.5) * 35.5);          // 走格中心，避免卡在两格交界
         }
     }
 
-    // ⑧ 队长（骑兵）探路：把上面那四个顶点一个个去。每段朝当前顶点跨一大步（STEP 格）定落脚点，
-    //    走一段停下来等队伍跟上；落脚点优先选"离家更远"的方向，被挡死了才退而求其次。
-    if (leader && leader->NowState == HUMAN_STATE_IDLE){
-        static int hop_x = -1, hop_y = -1;    // 本段的中间落脚点
-        static int wp_idx = 0;                // 走到第几个顶点了
-        static int wait_cnt = 0;              // 等队伍等了多少帧
-        static int wp_timer = 0;              // 当前顶点耗了多少帧
-        static int stuck = 0;                 // 连着多少帧没挪窝
-        static int last_bx = -1, last_by = -1;
-        const int STEP = 10;                  // 每段步长（格）
-        const int GATHER_R = 16;              // 队友落在队长身后多远算掉队
+    // ⑧ 队长（弓兵，视野高）探路：
+    //    · 候选目标 = 四个地图角点 + 所有已知资源点（树木、矿石、浆果、猎物…）。
+    //      资源本身就是合法目的地，不要求那一格是"空地"；
+    //    · 不再检查沿途"这格见过没有"，也不自己算绕路：目标格直接丢给引擎的 A*，
+    //      引擎手上有完整地形，怎么绕由它决定；
+    //    · 不做"到点"判定：队长块坐标连续 STAY_LIMIT 帧没变化（走到了 / 被挡住 / 没路）
+    //      就认为这个目标结束，换下一个。
+    if (leader){
+        static int tgt_x = -1, tgt_y = -1;      // 当前目标格
+        static int stay_cnt = 0;                // 队长在原地待了多少帧
+        static int last_bx = -1, last_by = -1;  // 上一帧队长所在格
+        static std::set<int> failed;            // 最近去不成的目标，避免来回抖
+        const int STAY_LIMIT = 40;              // 连续这么多帧没挪窝就换目标
 
         int bx = leader->BlockDR;
         int by = leader->BlockUR;
         if (bx == last_bx && by == last_by){
-            stuck++;
+            stay_cnt++;
         }else{
-            stuck = 0;
+            stay_cnt = 0;
             last_bx = bx;
             last_by = by;
         }
 
-        // 两点之间是不是一路都能走（沿线采样，免得选到河对岸/林子那头的落脚点）
-        auto line_ok = [&](int x0, int y0, int x1, int y1)->bool{
-            int n = abs(x1 - x0);
-            if (abs(y1 - y0) > n) n = abs(y1 - y0);
-            if (n == 0) return can_pass(x0, y0);
-            for (int i = 0; i <= n; i++){
-                int px = safe(x0 + (x1 - x0) * i / n);
-                int py = safe(y0 + (y1 - y0) * i / n);
-                if (!can_pass(px, py)) return false;
+        if (tgt_x < 0 || stay_cnt >= STAY_LIMIT){
+            // 人没到就放弃了 -> 记下来，别下一帧又挑回同一个点
+            if (tgt_x >= 0 && find_distance(bx, by, tgt_x, tgt_y) > 3){
+                failed.insert(tgt_x * 1000 + tgt_y);
             }
-            return true;
-        };
+            if (failed.size() > 32) failed.clear();   // 卡太久就重新放开所有目标
 
-        // 走到当前顶点就换下一个；太久到不了（比如顶点落在水里）也跳过，保证四个都走一遍
-        wp_timer++;
-        if (wp_idx < wp_cnt &&
-            abs(bx - wp_list[wp_idx][0]) <= 2 && abs(by - wp_list[wp_idx][1]) <= 2){
-            wp_idx++;
-            hop_x = hop_y = -1;
-            wait_cnt = 0;
-            stuck = 0;
-            wp_timer = 0;
-        }
-        if (wp_idx < wp_cnt && wp_timer > 400){
-            wp_idx++;
-            hop_x = hop_y = -1;
-            wait_cnt = 0;
-            stuck = 0;
-            wp_timer = 0;
-        }
+            // —— 选下一个目标 ——
+            int best_x = -1, best_y = -1;
+            double best_score = -1e18;
+            double to_aim = find_distance(bx, by, aim_x, aim_y);
+            auto consider = [&](int cx, int cy){
+                if (cx < 0 || cy < 0 || cx >= MAP_L || cy >= MAP_U) return;
+                if (cx == tgt_x && cy == tgt_y) return;          // 不原地打转
+                if (failed.count(cx * 1000 + cy)) return;
+                double d_me = find_distance(bx, by, cx, cy);
+                if (d_me < 4) return;                            // 太近，去了也没意义
+                // 越能朝 aim（敌方老家）推进越好，同时别舍近求远
+                double score = (to_aim - find_distance(cx, cy, aim_x, aim_y)) * 2.0
+                             - d_me * 0.5;
+                if (score > best_score){
+                    best_score = score;
+                    best_x = cx;
+                    best_y = cy;
+                }
+            };
+            // 候选一：地图四个角（离 aim 最近的那个角会自然排在最前）
+            const int vx[4] = {0, 0, MAP_L - 1, MAP_L - 1};
+            const int vy[4] = {0, MAP_U - 1, 0, MAP_U - 1};
+            for (int c = 0; c < 4; c++) consider(vx[c], vy[c]);
+            // 候选二：所有已知资源点（树木、矿石、浆果、猎物…）
+            for (tagResource& r : info.resources) consider(r.BlockDR, r.BlockUR);
 
-        if (wp_idx < wp_cnt){
-            int tg_x = wp_list[wp_idx][0], tg_y = wp_list[wp_idx][1];
-            bool at_hop = (hop_x >= 0 && abs(bx - hop_x) <= 2 && abs(by - hop_y) <= 2);
-            bool hold = false;                    // 队伍没跟上，先站着等
-            bool pick_hop = false;
-            if (hop_x < 0 || at_hop){
-                int behind = 0;                   // 有多少队友还掉在后面
-                for (tagArmy& army : info.armies){
-                    if (&army == leader) continue;
-                    if (army.Sort == AT_PRIEST) continue;
-                    if (find_distance(army.BlockDR, army.BlockUR, bx, by) > GATHER_R) behind++;
-                }
-                if (behind > 0 && wait_cnt < 60){
-                    hold = true;                  // 等队伍跟上（最多等 60 帧，免得被卡住的兵拖死）
-                    wait_cnt++;
-                }else{
-                    wait_cnt = 0;
-                    pick_hop = true;              // 队伍齐了，定下一段落脚点
-                }
-            }else if (stuck > 30){
-                pick_hop = true;                  // 直线撞死了 -> 换个落脚点绕过去
-                stuck = 0;
-            }
-
-            if (pick_hop){
-                double vx = double(tg_x - bx), vy = double(tg_y - by);
-                double vlen = sqrt(vx * vx + vy * vy);
-                if (vlen > 0.001){ vx /= vlen; vy /= vlen; }
-                double home_dis = find_distance(bx, by, center_x, center_y);
-                const double ANG[13] = {0, 15, -15, 30, -30, 45, -45, 60, -60, 90, -90, 135, -135};
-                int out_x = -1, out_y = -1;       // 朝目标走且远离家的落脚点
-                int any_x = -1, any_y = -1;       // 只要求朝目标走的落脚点
-                double best_dis = 0, any_dis = 0;
-                for (int a = 0; a < 13; a++){
-                    double rad = ANG[a] * 3.14159265 / 180.0;
-                    double dx = vx * cos(rad) - vy * sin(rad);
-                    double dy = vx * sin(rad) + vy * cos(rad);
-                    int tx = safe(bx + int(dx * STEP));
-                    int ty = safe(by + int(dy * STEP));
-                    if (!line_ok(bx, by, tx, ty)) continue;
-                    double dis = find_distance(tx, ty, tg_x, tg_y);
-                    if (any_x < 0 || dis < any_dis){
-                        any_x = tx;
-                        any_y = ty;
-                        any_dis = dis;
-                    }
-                    if (find_distance(tx, ty, center_x, center_y) <= home_dis) continue;   // 方向必须远离市镇中心
-                    if (out_x < 0 || dis < best_dis){
-                        out_x = tx;
-                        out_y = ty;
-                        best_dis = dis;
-                    }
-                }
-                if (out_x < 0){ out_x = any_x; out_y = any_y; }        // 往外走不了就先朝目标顶点走
-                if (out_x < 0){                                        // 实在没处绕：挪一小步离开死角
-                    for (int r = 2; r <= 4 && out_x < 0; r++){
-                        for (int ddx = -r; ddx <= r && out_x < 0; ddx++){
-                            for (int ddy = -r; ddy <= r; ddy++){
-                                if (abs(ddx) != r && abs(ddy) != r) continue;
-                                int tx = safe(bx + ddx), ty = safe(by + ddy);
-                                if (!can_pass(tx, ty)) continue;
-                                out_x = tx;
-                                out_y = ty;
-                                break;
-                            }
-                        }
-                    }
-                }
-                hop_x = out_x;
-                hop_y = out_y;
-                stuck = 0;
-            }
-
-            if (!hold){
-                int go_x = (hop_x >= 0) ? hop_x : tg_x;
-                int go_y = (hop_y >= 0) ? hop_y : tg_y;
-                if (!(abs(bx - go_x) <= 1 && abs(by - go_y) <= 1)){
-                    ai.HumanMove(leader->SN, (go_x + 0.5) * 35.5, (go_y + 0.5) * 35.5);
-                }
+            if (best_x < 0){
+                failed.clear();                 // 全被拉黑了，清空重来
+                tgt_x = tgt_y = -1;
+            }else{
+                tgt_x = best_x;
+                tgt_y = best_y;
+                stay_cnt = 0;
+                ai.DebugText("队长去探路: " + QString::number(tgt_x) + "," + QString::number(tgt_y));
+                ai.HumanMove(leader->SN, (tgt_x + 0.5) * 35.5, (tgt_y + 0.5) * 35.5);
             }
         }
     }
