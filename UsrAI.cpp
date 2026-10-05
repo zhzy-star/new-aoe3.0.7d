@@ -17,6 +17,26 @@ int stock_advance = 0;      // 仓库科技全部升完 = 1（之前不主动进
 enum stage{STAGE_FIRST, STAGE_SECOND, STAGE_THIRD};
 stage now_stage = STAGE_FIRST;
 
+// 进攻状态：先记录敌情，再在敌我之间的安全位置集结，最后才允许推进。
+static const int ASSAULT_MIN_ARMY = 16;
+static const int RALLY_BACKOFF = 8;
+static bool assault_started = false;
+static int last_enemy_contact_x = -1;
+static int last_enemy_contact_y = -1;
+static int last_enemy_contact_frame = -1;
+static int rally_x = -1;
+static int rally_y = -1;
+static int rally_target_x = -1;
+static int rally_target_y = -1;
+
+// 拉扯突击者：一次只保留一个，回到初始位置后才恢复为普通战斗单位。
+static int skirmisher_sn = -1;
+static int skirmisher_home_x = -1;
+static int skirmisher_home_y = -1;
+static bool skirmisher_retreating = false;
+static bool skirmisher_done = false;
+static int skirmisher_last_command_frame = -100000;
+
 std::vector<tagFarmer>idleFarmer;
 std::vector<tagFarmer>collectFarmer;
 std::vector<tagFarmer>huntFarmer;
@@ -850,10 +870,6 @@ static double enemy_range_blocks(int sort){
     }
 }
 
-// 某格能不能走：只要不是海、没有建筑/资源挡路就算能走。
-// 注意：这里**不再要求"这一格已经探索过"**。以前要求 GRASS/SHOAL 时，
-// 未探索格（MAPPATTERN_UNKNOWN）会被当成墙，等于让 AI 只能在自己走过的路上打转。
-// 真正的绕路交给引擎的 A*（引擎手上有完整地形），AI 只负责选点。
 static bool can_pass(int x, int y){
     int t = (*info.theMap)[x][y].type;
     if (t == MAPPATTERN_OCEAN) return false;            // 海/河：不能走
@@ -861,11 +877,278 @@ static bool can_pass(int x, int y){
     return true;
 }
 
-// 最近一次进入防守（defend）的帧号：defend() 每帧置位，priest_guard() 据此判断"这一帧是防守"。
-// 同一帧里 defend()/dodge()/attack() 都会调用 priest_guard()（顺序还随阶段变化），
-// 用帧号记住防守状态，后调用的 dodge() 才不会把防守时定下的转化目标顶掉。
+// 记录最近一次真正有价值的敌情。被敌人攻击的单位优先，其次取离主营最近的可见敌军。
+// 这个坐标既用于集结点，也用于突击者的拉扯方向。
+static void record_enemy_contact(){
+    int best_x = -1, best_y = -1;
+    double best_score = 1e18;
+    for (const tagArmy& enemy : info.enemy_armies){
+        bool attacking_us = false;
+        for (const tagArmy& own : info.armies){
+            if (enemy.WorkObjectSN == own.SN){
+                attacking_us = true;
+                break;
+            }
+        }
+        double score = find_distance(center_x, center_y, enemy.BlockDR, enemy.BlockUR);
+        if (attacking_us) score -= 1000.0;
+        if (best_x < 0 || score < best_score){
+            best_x = enemy.BlockDR;
+            best_y = enemy.BlockUR;
+            best_score = score;
+        }
+    }
+    if (best_x < 0){
+        for (const tagBuilding& enemy : info.enemy_buildings){
+            double score = find_distance(center_x, center_y, enemy.BlockDR, enemy.BlockUR);
+            if (best_x < 0 || score < best_score){
+                best_x = enemy.BlockDR;
+                best_y = enemy.BlockUR;
+                best_score = score;
+            }
+        }
+    }
+    if (best_x >= 0){
+        last_enemy_contact_x = best_x;
+        last_enemy_contact_y = best_y;
+        last_enemy_contact_frame = info.GameFrame;
+    }
+}
+
+static bool choose_rally_point(){
+    int enemy_x = last_enemy_contact_x;
+    int enemy_y = last_enemy_contact_y;
+    if (enemy_x < 0 || enemy_y < 0) return false;
+
+    // 第一次探路发现的敌情就是本轮进攻目标，后续不因视野刷新而改掉集结方向。
+    rally_target_x = enemy_x;
+    rally_target_y = enemy_y;
+
+    double dx = double(center_x - enemy_x);
+    double dy = double(center_y - enemy_y);
+    double len = sqrt(dx * dx + dy * dy);
+    if (len < 0.001){
+        enemy_x = safe(MAP_L - 1 - center_x);
+        enemy_y = safe(MAP_U - 1 - center_y);
+        dx = double(center_x - enemy_x);
+        dy = double(center_y - enemy_y);
+        len = sqrt(dx * dx + dy * dy);
+    }
+    if (len < 0.001) return false;
+
+    rally_x = safe(enemy_x + int(dx / len * RALLY_BACKOFF + (dx >= 0 ? 0.5 : -0.5)));
+    rally_y = safe(enemy_y + int(dy / len * RALLY_BACKOFF + (dy >= 0 ? 0.5 : -0.5)));
+    if (!can_pass(rally_x, rally_y)){
+        bool found = false;
+        for (int r = 1; r <= 4 && !found; r++){
+            for (int ox = -r; ox <= r && !found; ox++){
+                for (int oy = -r; oy <= r; oy++){
+                    if (abs(ox) != r && abs(oy) != r) continue;
+                    int tx = safe(rally_x + ox), ty = safe(rally_y + oy);
+                    if (can_pass(tx, ty)){
+                        rally_x = tx;
+                        rally_y = ty;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!found) return false;
+    }
+    ai.DebugText("进攻集结点: " + QString::number(rally_x) + "," + QString::number(rally_y));
+    return true;
+}
+
+// 在集结点周围使用 5*5 区域。中心拥堵时，引擎会判目标不可达，外围格子可以持续补位。
+static vector<Point> rally_positions(){
+    vector<Point> positions;
+    if (rally_x < 0 || rally_y < 0) return positions;
+    for (int radius = 2; radius >= 0; radius--){
+        for (int dx = -radius; dx <= radius; dx++){
+            for (int dy = -radius; dy <= radius; dy++){
+                if (abs(dx) != radius && abs(dy) != radius) continue;
+                int x = safe(rally_x + dx), y = safe(rally_y + dy);
+                if (can_pass(x, y)) positions.push_back(Point(x, y));
+            }
+        }
+    }
+    return positions;
+}
+
+// 进攻前的集结状态机。返回 true 才允许后续 attack() 推进和接战。
+static bool gather_army(){
+    if (assault_started) return true;
+    if (!stock_advance) return false;
+
+    int alive = 0;
+    tagArmy* priest = nullptr;
+    for (tagArmy& army : info.armies){
+        if (army.Blood <= 0) continue;
+        alive++;
+        if (army.Sort == AT_PRIEST) priest = &army;
+    }
+    if (alive < ASSAULT_MIN_ARMY){
+        return false;
+    }
+
+    // 尚未发现敌情时完全交给原 attack() 队长探路逻辑，不新增另一套探路命令。
+    if (last_enemy_contact_x < 0) return false;
+    if (rally_x < 0 && !choose_rally_point()) return false;
+
+    vector<Point> positions = rally_positions();
+    if (positions.empty()) return false;
+    int slot_index = 0;
+    int priest_slot = 0;
+    double priest_best = -1.0;
+    for (int i = 0; i < (int)positions.size(); i++){
+        double d = find_distance(positions[i].x, positions[i].y, last_enemy_contact_x, last_enemy_contact_y);
+        if (d > priest_best){ priest_best = d; priest_slot = i; }
+    }
+
+    int near_count = 0;
+    for (tagArmy& army : info.armies){
+        if (army.Blood <= 0) continue;
+        if (army.Sort == AT_PRIEST){
+            if (army.NowState == HUMAN_STATE_IDLE && find_distance(army.BlockDR, army.BlockUR,
+                    positions[priest_slot].x, positions[priest_slot].y) > 2.5){
+                ai.HumanMove(army.SN, (positions[priest_slot].x + 0.5) * BLOCKSIDELENGTH,
+                             (positions[priest_slot].y + 0.5) * BLOCKSIDELENGTH);
+            }
+            if (find_distance(army.BlockDR, army.BlockUR, rally_x, rally_y) <= 5.0) near_count++;
+            continue;
+        }
+        if (slot_index == priest_slot) slot_index++;
+        if (slot_index >= (int)positions.size()) slot_index = (int)positions.size() - 1;
+        const Point& rally_position = positions[slot_index++];
+        if (army.NowState == HUMAN_STATE_IDLE && find_distance(army.BlockDR, army.BlockUR, rally_position.x, rally_position.y) > 2.5){
+            ai.HumanMove(army.SN, (rally_position.x + 0.5) * BLOCKSIDELENGTH,
+                         (rally_position.y + 0.5) * BLOCKSIDELENGTH);
+        }
+        if (find_distance(army.BlockDR, army.BlockUR, rally_x, rally_y) <= 5.0) near_count++;
+    }
+
+    int required = int(alive * 0.70);
+    if (required < 12) required = 12;
+    if (near_count >= required && priest != nullptr &&
+        find_distance(priest->BlockDR, priest->BlockUR, rally_x, rally_y) <= 5.0){
+        assault_started = true;
+        ai.DebugText("军队集结完成，开始拉扯进攻");
+        return true;
+    }
+    return false;
+}
+
+// 让一个最靠近敌方角落的单位做探针。它没有接敌时向前探，接敌或进入威胁距离后
+// 立即回到记录的初始坐标；返回后解除突击者身份，交给普通集火逻辑。
+static bool run_skirmisher(tagArmy* leader){
+    if (!assault_started) return false;
+
+    // 突击者身份只在该单位死亡时解除；敌军暂时离开视野不能触发换人。
+    tagArmy* skirmisher = nullptr;
+    for (tagArmy& army : info.armies){
+        if (army.SN == skirmisher_sn && army.Blood > 0){
+            skirmisher = &army;
+            break;
+        }
+    }
+    if (skirmisher == nullptr && skirmisher_sn >= 0){
+        ai.DebugText("突击者阵亡，重新选择");
+        skirmisher_sn = -1;
+        skirmisher_retreating = false;
+        skirmisher_done = false;
+    }
+    if (skirmisher_done) return false;
+
+    const int target_x = rally_target_x >= 0 ? rally_target_x
+        : (last_enemy_contact_x >= 0 ? last_enemy_contact_x : safe(MAP_L - 1 - center_x));
+    const int target_y = rally_target_y >= 0 ? rally_target_y
+        : (last_enemy_contact_y >= 0 ? last_enemy_contact_y : safe(MAP_U - 1 - center_y));
+    if (skirmisher == nullptr){
+        // 原 attack() 已经选出的队长就是突击者，保持原探路兵不变。
+        if (leader == nullptr || leader->Sort == AT_PRIEST ||
+            leader->Sort == AT_STONE_THROWER || leader->Blood <= 0) return false;
+        skirmisher = leader;
+        if (skirmisher == nullptr) return false;
+        skirmisher_sn = skirmisher->SN;
+        skirmisher_home_x = skirmisher->BlockDR;
+        skirmisher_home_y = skirmisher->BlockUR;
+        skirmisher_retreating = false;
+        skirmisher_last_command_frame = -100000;
+        ai.DebugText("选定突击者: " + QString::number(skirmisher_sn));
+    }
+
+    bool threatened = false;
+    for (const tagArmy& enemy : info.enemy_armies){
+        if (enemy.WorkObjectSN == skirmisher->SN ||
+            find_distance(skirmisher->BlockDR, skirmisher->BlockUR,
+                          enemy.BlockDR, enemy.BlockUR) <= 8.0){
+            threatened = true;
+            break;
+        }
+    }
+
+    if (threatened) skirmisher_retreating = true;
+    if (skirmisher_retreating){
+        if (find_distance(skirmisher->BlockDR, skirmisher->BlockUR,
+                          skirmisher_home_x, skirmisher_home_y) <= 2.5){
+            skirmisher_retreating = false;
+            skirmisher_done = true;
+            ai.DebugText("突击者返回，解除突击者身份");
+            return false;
+        }
+        if (info.GameFrame - skirmisher_last_command_frame >= 8){
+            ai.HumanMove(skirmisher->SN, (skirmisher_home_x + 0.5) * BLOCKSIDELENGTH,
+                         (skirmisher_home_y + 0.5) * BLOCKSIDELENGTH);
+            skirmisher_last_command_frame = info.GameFrame;
+        }
+        return true;
+    }
+
+    // 没有接敌时，突击者一次只前进几格，避免直接撞进主营。
+    double dx = double(target_x - skirmisher->BlockDR);
+    double dy = double(target_y - skirmisher->BlockUR);
+    double len = sqrt(dx * dx + dy * dy);
+    if (len > 0.001 && skirmisher->NowState == HUMAN_STATE_IDLE &&
+        info.GameFrame - skirmisher_last_command_frame >= 12){
+        const int step = 4;
+        int tx = safe(skirmisher->BlockDR + int(dx / len * step + (dx >= 0 ? 0.5 : -0.5)));
+        int ty = safe(skirmisher->BlockUR + int(dy / len * step + (dy >= 0 ? 0.5 : -0.5)));
+        ai.HumanMove(skirmisher->SN, (tx + 0.5) * BLOCKSIDELENGTH,
+                     (ty + 0.5) * BLOCKSIDELENGTH);
+        skirmisher_last_command_frame = info.GameFrame;
+    }
+
+    // 突击者探路时，主力只向敌方角落推进 1~2 格；投石车留在队形后方。
+    if (leader != nullptr){
+        double ldx = double(target_x - leader->BlockDR);
+        double ldy = double(target_y - leader->BlockUR);
+        double llen = sqrt(ldx * ldx + ldy * ldy);
+        if (llen > 0.001){
+            for (tagArmy& army : info.armies){
+                if (army.Blood <= 0 || army.Sort == AT_PRIEST || army.Sort == AT_STONE_THROWER ||
+                    army.SN == skirmisher->SN || army.NowState != HUMAN_STATE_IDLE) continue;
+                int tx = safe(army.BlockDR + int(ldx / llen * 2.0 + (ldx >= 0 ? 0.5 : -0.5)));
+                int ty = safe(army.BlockUR + int(ldy / llen * 2.0 + (ldy >= 0 ? 0.5 : -0.5)));
+                if (find_distance(army.BlockDR, army.BlockUR, tx, ty) >= 1.0){
+                    ai.HumanMove(army.SN, (tx + 0.5) * BLOCKSIDELENGTH,
+                                 (ty + 0.5) * BLOCKSIDELENGTH);
+                }
+            }
+            for (tagArmy& army : info.armies){
+                if (army.Sort != AT_STONE_THROWER || army.Blood <= 0 || army.NowState != HUMAN_STATE_IDLE) continue;
+                int tx = safe(leader->BlockDR - int(ldx / llen * 4.0));
+                int ty = safe(leader->BlockUR - int(ldy / llen * 4.0));
+                if (find_distance(army.BlockDR, army.BlockUR, tx, ty) > 3.0){
+                    ai.HumanMove(army.SN, (tx + 0.5) * BLOCKSIDELENGTH,
+                                 (ty + 0.5) * BLOCKSIDELENGTH);
+                }
+            }
+        }
+    }
+    return true;
+}
 static int defend_frame_no = -1;
-// 防守时投石车的转化加成：压过"正在打我"(+100)和普通远程(+30)，只要它在候选里就先吃它
 static const double SIEGE_CONVERT_BONUS = 1000.0;
 
 // 祭司统一处理（defend / dodge / attack 都走这里，不造新塔，只靠自己走位）：
@@ -1169,6 +1452,21 @@ void get_corner_point(int idx, double& px, double& py){
     px = safe(center_x + DIR4[idx][0] * int(EXPLORE_RADIUS));
     py = safe(center_y + DIR4[idx][1] * int(EXPLORE_RADIUS));
 }
+// ===== 探路硬性范围：祭司不可以离开市镇中心半径 EXPLORE_MAX_R 的圈 =====
+static const double EXPLORE_MAX_R = 16.0;
+// 目标点是否在允许的圈内
+bool in_explore_range(double px, double py){
+    return find_distance(center_x, center_y, int(px), int(py)) <= EXPLORE_MAX_R;
+}
+// 万一目标点超出圈，就沿"中心 -> 目标"方向拉回到圈上
+void clamp_explore_point(double& px, double& py){
+    double dx = px - center_x, dy = py - center_y;
+    double d = sqrt(dx * dx + dy * dy);
+    if (d > EXPLORE_MAX_R && d > 0.001){
+        px = center_x + dx / d * EXPLORE_MAX_R;
+        py = center_y + dy / d * EXPLORE_MAX_R;
+    }
+}
 // ===== 资源群：同类的资源相隔 CLUSTER_RADIUS 格以内算作一群（可以扩散），每群只访问左上角、右下角两个顶点 =====
 static const int CLUSTER_RADIUS = 4;         // "半径4格以内"
 static std::vector<Point> explore_points;    // 每帧按当前可见资源重建的顶点表
@@ -1295,6 +1593,7 @@ void explore(){
                 explore_adjust_point(tx, ty);
             }
         }
+        clamp_explore_point(tx, ty);               // 硬性范围：不许离开市镇中心半径 16
         if (!explore_corner_done){
             // 走 4 个点这个阶段只做这一件事，做完就返回
             if (fabs(tx - explore_last_x) < 0.01 && fabs(ty - explore_last_y) < 0.01){
@@ -1312,13 +1611,17 @@ void explore(){
     }
 
     // 2. 挑一个还没走访过的资源（一轮走完就清空记录重来，这一轮新探到的资源会被带上）
-    if ((int)visit_done.size() >= (int)info.resources.size()){
+    int in_range_cnt = 0;                                  // 圈内可见资源数（只在这些里面轮）
+    for (tagResource& resource : info.resources){
+        if (in_explore_range(resource.BlockDR, resource.BlockUR)) in_range_cnt++;
+    }
+    if ((int)visit_done.size() >= in_range_cnt){
         visit_done.clear();
         visit_target_sn = -1;
     }
     tagResource* target = nullptr;
     for (tagResource& resource : info.resources){
-        if (resource.SN == visit_target_sn){
+        if (resource.SN == visit_target_sn && in_explore_range(resource.BlockDR, resource.BlockUR)){
             target = &resource;
             break;
         }
@@ -1327,6 +1630,7 @@ void explore(){
         double best = -1;
         for (tagResource& resource : info.resources){
             if (visit_done.count(resource.SN)) continue;
+            if (!in_explore_range(resource.BlockDR, resource.BlockUR)) continue;   // 超出半径 16 的资源不去
             double d = find_distance(flamen->BlockDR, flamen->BlockUR, resource.BlockDR, resource.BlockUR);
             if (best < 0 || d < best){
                 best = d;
@@ -1381,6 +1685,9 @@ void explore(){
             get_explore_point(explore_index, tx, ty);
         }
     }
+
+    // 硬性范围：不管走资源还是巡逻，目标点一律拉回以市镇中心为圆心、半径 EXPLORE_MAX_R 的圈内
+    clamp_explore_point(tx, ty);
 
     // 3. 目标点和上次一样，但祭司可能已经停了（被打断等）-> 补一次指令
     if (fabs(tx - explore_last_x) < 0.01 && fabs(ty - explore_last_y) < 0.01){
@@ -1583,6 +1890,15 @@ void army_prepare(){
                         info.Gold >= BUILDING_COLLAGE_CREATE_HOPLITE_GOLD){
                         ai.BuildingAction(building.SN, BUILDING_COLLAGE_CREATE_HOPLITE);
                     }
+                }else if (building.Type == BUILDING_SIEGE){
+                    int count = 0;
+                    for (tagArmy& army : info.armies){
+                        if (army.Sort == AT_STONE_THROWER) count++;
+                    }
+                    if (count < 4 && info.Wood >= BUILDING_SIEGE_CREATE_STONE_THROWER_WOOD &&
+                        info.Gold >= BUILDING_SIEGE_CREATE_STONE_THROWER_GOLD){
+                        ai.BuildingAction(building.SN, BUILDING_SIEGE_CREATE_STONE_THROWER);
+                    }
                 }
             }
         }
@@ -1654,19 +1970,31 @@ void army_prepare(){
 void detect_wave(){
     // 第三波特有的兵种：投石车、四马战车、骑兵，前两波不会出现，
     // 一旦在视野里看到它们，说明第三波的兵已经来了
-    static bool third_wave_came = false;
-    if (!third_wave_came){
-        for (tagArmy& enemy : info.enemy_armies){
+    static int third_wave_seen_frame = -1;
+    static int enemy_empty_since_frame = -1;
+    if (third_wave_seen_frame < 0){
+        for (const tagArmy& enemy : info.enemy_armies){
             if (enemy.Sort == AT_STONE_THROWER || enemy.Sort == AT_CHARIOT || enemy.Sort == AT_CAVALRY){
-                third_wave_came = true;
+                third_wave_seen_frame = info.GameFrame;
                 ai.DebugText("第三波来了");
                 break;
             }
         }
     }
-    // 第三波来过，且当前处于脱战状态（视野里已经没有敌人），
-    // 说明第三波的兵已经被全部打死，第三波结束，进入第三阶段
-    if (third_wave_came && info.enemy_armies.empty()){
+    if (third_wave_seen_frame < 0) return;
+
+    // 先给第三波敌军到齐、交战留出时间，再根据视野判断波次是否结束。
+    const int WAVE_WAIT_MS = 20000;
+    const int EMPTY_CONFIRM_MS = 3000;
+    if (1LL * (info.GameFrame - third_wave_seen_frame) * TimePerFrame < WAVE_WAIT_MS) return;
+
+    // enemy_armies 只包含当前可见的敌军；短暂离开视野不能算打败。
+    if (!info.enemy_armies.empty()){
+        enemy_empty_since_frame = -1;
+        return;
+    }
+    if (enemy_empty_since_frame < 0) enemy_empty_since_frame = info.GameFrame;
+    if (1LL * (info.GameFrame - enemy_empty_since_frame) * TimePerFrame >= EMPTY_CONFIRM_MS){
         ai.DebugText("第三波结束，进入第三阶段");
         now_stage = STAGE_THIRD;
     }
@@ -2073,9 +2401,14 @@ void manage(){
         } else if (farmer_num <= 16){
             // 先修两个房子，房子修好之后6个浆果
             // 剩下的人打猎
-            collect_fruit(6);
             cut_tree(3);
-            hunt_gazelle(farmer_num - 9);
+            if (hunt_final){
+                hunt_gazelle(0);
+                collect_fruit(6 + farmer_num - 9);
+            }else{
+                hunt_gazelle(farmer_num - 9);
+                collect_fruit(6);
+            }
         } else {
             // 6人浆果/农场，5人打猎，1人造房子
             // 剩下的砍树，打猎的结束后：3个采集，2个砍树
@@ -2222,6 +2555,13 @@ void manage(){
                 composite_bowman_count_++;
             }
         }
+        // 靶场升级复合弓兵,调研升级,兵营升级阔剑兵
+        for (tagBuilding& building : info.buildings){
+            if (building.Type == BUILDING_RANGE && (building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_FOOD && info.Wood >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_WOOD){
+                ai.BuildingAction(building.SN, BUILDING_RANGE_UPGRADE_COMPOSITE_BOW);
+                break;
+            }
+        }
         // 金矿升级，农场升级
         if (composite_bowman_count_ >= 3){
             for (tagBuilding& building : info.buildings){
@@ -2232,17 +2572,11 @@ void manage(){
                     }
                 }
                 if (building.Type == BUILDING_MARKET){
-                    if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_MARKET_CRAFT_UPGRADE_FOOD && info.Wood >= BUILDING_MARKET_CRAFT_UPGRADE_WOOD){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_MARKET_CRAFT_UPGRADE_FOOD + 20 && info.Wood >= BUILDING_MARKET_CRAFT_UPGRADE_WOOD){
                         ai.BuildingAction(building.SN, BUILDING_MARKET_CRAFT_UPGRADE);
+                        break;
                     }
                 }
-            }
-        }
-        // 靶场升级复合弓兵,调研升级,兵营升级阔剑兵
-        for (tagBuilding& building : info.buildings){
-            if (building.Type == BUILDING_RANGE && (building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_FOOD && info.Wood >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_WOOD){
-                ai.BuildingAction(building.SN, BUILDING_RANGE_UPGRADE_COMPOSITE_BOW);
-                break;
             }
         }
         if (composite_bowman_count_ >= 2){
@@ -2275,6 +2609,9 @@ void manage(){
         if (count_building(BUILDING_STABLE) >= 1 && count_building2(BUILDING_COLLAGE) < 1 && !buildFarmer.empty()){
             build(BUILDING_COLLAGE, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1, BUILD_COLLAGE_WOOD);
         }
+        if (count_building(BUILDING_COLLAGE) >= 1 && count_building2(BUILDING_SIEGE) < 1 && !buildFarmer.empty()){
+            build(BUILDING_SIEGE, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 3, 1, BUILD_SIEGE_WOOD);
+        }
         // 造人计划：农民数量在20以内
         if ((farmer_num < 20) && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
             for (tagBuilding& building : info.buildings){
@@ -2304,6 +2641,14 @@ void manage(){
         int farmer_num = int(info.farmers.size()) - 1;
         if (farmer_num >= 20){
             if (fight){
+                int dd = 0;
+                if (info.Gold >= 300){
+                    dd = 3;
+                }
+                int jj = 0;
+                if (info.Wood >= 500){
+                    jj = 3;
+                }
                 int k = 0;
                 if (hunt_final){
                     k = 5;
@@ -2312,17 +2657,25 @@ void manage(){
                     hunt_gazelle(5);
                 }
                 if (collect_final){
-                    farm(7+k);
+                    farm(7+k+dd);
                 }else{
-                    collect_fruit(7+k);
+                    collect_fruit(7+k+dd);
                 }
-                cut_tree(4);
-                dig_gold(2);
+                cut_tree(3 - jj);
+                dig_gold(3 - dd + jj);
             }else{
             // 黄金很多
             // 6人浆果/农场，5人打猎，1人造房子，5人砍树，3人金矿
             // 打猎五个人：2人砍树，3个农场
                 int k = 0;
+                int dd = 0;
+                if (info.Gold >= 400){
+                    dd = 2;
+                }
+                int jj = 0;
+                if (info.Wood >= 500){
+                    jj = 5;
+                }
                 if (hunt_final){
                     k = 3;
                     hunt_gazelle(0);
@@ -2330,12 +2683,12 @@ void manage(){
                     hunt_gazelle(5);
                 }
                 if (collect_final){
-                    farm(7+k);
+                    farm(6+k+dd);
                 }else{
-                    collect_fruit(7+k);
+                    collect_fruit(6+k+dd);
                 }
-                cut_tree(5 + k*2/3);
-                dig_gold(1);
+                cut_tree(5 + k*2/3 - jj);
+                dig_gold(2 - dd + jj);
             }
         }
         // 造人计划：农民数量在20以内
@@ -2355,7 +2708,7 @@ void manage(){
         if (int(info.Human_Num) >= 50){
             fight = 1;
         }
-        if (fight && info.armies.size() >= 16){
+        if (fight && info.armies.size() >= ASSAULT_MIN_ARMY){
             attack();
         }
         if (!buildFarmer.empty()){
@@ -2368,6 +2721,7 @@ void UsrAI::processData()
     //DebugText(QString::number(center_x) + "," + QString::number(center_y));
     info = getInfo();
     mmap();
+    record_enemy_contact();
     refreshFarmerList();
     manage();
     ai.CommitInstruction();
