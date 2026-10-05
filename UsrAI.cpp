@@ -929,7 +929,7 @@ void defend(){
                 for (tagArmy& army : info.armies){
                     if (army.Sort == AT_PRIEST) continue;
                     if (army.Blood >= army.MaxBlood) continue;
-                    if (!in_tower_cover(army.BlockDR, army.BlockUR, 6)) continue;   // 塔射程7 - 贴身1 = 6
+                    if (!in_tower_cover(army.BlockDR, army.BlockUR, 7)) continue;   // 塔射程7 - 贴身1 = 6
                     double dis = find_distance(priest.BlockDR, priest.BlockUR, army.BlockDR, army.BlockUR);
                     double miss = 1.0 - double(army.Blood) / double(army.MaxBlood);
                     double score = miss * 10.0 - dis;                               // 越残、越近越优先
@@ -1063,9 +1063,18 @@ void dodge(){
         ai.DebugText("没有箭塔我跑什么跑");
         return;
     }  // 没有箭塔就别乱跑，或者直接躲回 center
-    if (!(!x1 && !x2 && !y1 && !y2)){
+    if ((x1 && y1) && (x2 && y2)){
         base_x = (x1 + x2)/2.0 + 1;
         base_y = (y1 + y2)/2.0 + 1;
+    }else if (x1 && y1){
+        base_x = x1;
+        base_y = y1;
+    }else if (x2 && y2){
+        base_x = x2;
+        base_y = y2;
+    }else{
+        base_x = center_x;
+        base_y = center_y;
     }
     safe_x = base_x;
     safe_y = base_y;
@@ -1164,16 +1173,89 @@ void army_prepare(){
         }
 
     }
+    // 最终阶段，有就造吧
+    if (now_stage == STAGE_THIRD){
+        if (int(info.Human_Num) < info.Human_MaxNum){
+            for (tagBuilding& building : info.buildings){
+                if (building.Type == BUILDING_RANGE){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_RANGE_CREATE_COMPOSITE_BOWMAN_FOOD && info.Gold >= BUILDING_RANGE_CREATE_COMPOSITE_BOWMAN_GOLD){
+                        ai.BuildingAction(building.SN, BUILDING_RANGE_CREATE_COMPOSITE_BOWMAN);
+                    }
+                }
+                if (building.Type == BUILDING_STABLE){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_STABLE_CREATE_CAVALRY_FOOD && info.Gold >= BUILDING_STABLE_CREATE_CAVALRY_GOLD){
+                        ai.BuildingAction(building.SN, BUILDING_STABLE_CREATE_CAVALRY);
+                    }
+                }
+                if (building.Type == BUILDING_ARMYCAMP){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_ARMYCAMP_CREATE_BROADSWORD_FOOD && info.Gold >= BUILDING_ARMYCAMP_CREATE_BROADSWORD_GOLD){
+                        ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_CREATE_BROADSWORD);
+                    }
+                }
+                if (building.Type == BUILDING_RANGE){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_RANGE_CREATE_CHARIOT_ARCHER_FOOD && info.Wood >= BUILDING_RANGE_CREATE_CHARIOT_ARCHER_WOOD){
+                        ai.BuildingAction(building.SN, BUILDING_RANGE_CREATE_CHARIOT_ARCHER);
+                    }
+                }
+                if (building.Type == BUILDING_STABLE){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_STABLE_CREATE_CHARIOT_FOOD && info.Wood >= BUILDING_STABLE_CREATE_CHARIOT_WOOD){
+                        ai.BuildingAction(building.SN, BUILDING_STABLE_CREATE_CHARIOT);
+                    }
+                }
+                if (building.Type == BUILDING_COLLAGE){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent>= 100) && info.Meat >= BUILDING_COLLAGE_CREATE_HOPLITE_FOOD && info.Gold >= BUILDING_COLLAGE_CREATE_HOPLITE_GOLD){
+                        ai.BuildingAction(building.SN, BUILDING_COLLAGE_CREATE_HOPLITE);
+                    }
+                }
+            }
+
+        }
+        for (tagBuilding& building : info.buildings){
+            if (building.Type == BUILDING_STOCK){
+                if (building.ProjectPercent <= 0 || building.ProjectPercent >= 100){
+                    ai.BuildingAction(building.SN, BUILDING_STOCK_UPGRADE_DEFENSE_INFANTRY);
+                    break;
+                }
+                if (building.ProjectPercent <= 0 || building.ProjectPercent >= 100){
+                    ai.BuildingAction(building.SN, BUILDING_STOCK_UPGRADE_DEFENSE_ARCHER);
+                    break;
+                }
+                if (building.ProjectPercent <= 0 || building.ProjectPercent >= 100){
+                    ai.BuildingAction(building.SN, BUILDING_STOCK_UPGRADE_DEFENSE_RIDER);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 // 波次检测
 void detect_wave(){
-
+    // 第三波特有的兵种：投石车、四马战车、骑兵，前两波不会出现，
+    // 一旦在视野里看到它们，说明第三波的兵已经来了
+    static bool third_wave_came = false;
+    if (!third_wave_came){
+        for (tagArmy& enemy : info.enemy_armies){
+            if (enemy.Sort == AT_STONE_THROWER || enemy.Sort == AT_CHARIOT || enemy.Sort == AT_CAVALRY){
+                third_wave_came = true;
+                ai.DebugText("第三波来了");
+                break;
+            }
+        }
+    }
+    // 第三波来过，且当前处于脱战状态（视野里已经没有敌人），
+    // 说明第三波的兵已经被全部打死，第三波结束，进入第三阶段
+    if (third_wave_came && info.enemy_armies.empty()){
+        ai.DebugText("第三波结束，进入第三阶段");
+        now_stage = STAGE_THIRD;
+    }
 }
 
 // 进攻
 void attack(){
-
+    // 探索的时候由祭司作为主c，其他兵种围绕在他旁边，半径为10
+    // 脱战时祭司回血，进攻时其他兵一起上
+    // 探索的思路类似深度优先，但是以市镇中心作为起点，猜测市镇中心中心对称的地方为最终目的地
 }
 
 // 阶段管理函数
