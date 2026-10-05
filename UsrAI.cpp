@@ -36,6 +36,7 @@ static int skirmisher_home_y = -1;
 static bool skirmisher_retreating = false;
 static bool skirmisher_done = false;
 static int skirmisher_last_command_frame = -100000;
+static std::vector<int> attack_guard_sn;
 
 std::vector<tagFarmer>idleFarmer;
 std::vector<tagFarmer>collectFarmer;
@@ -1148,6 +1149,144 @@ static bool run_skirmisher(tagArmy* leader){
     }
     return true;
 }
+
+// 进攻时固定维护最多 5 名祭司护卫。护卫名单只在成员死亡或离队时补充，
+// 不会因为每帧视野变化而反复更换。
+static void maintain_priest_guard(tagArmy* priest, tagArmy* leader){
+    if (!assault_started || priest == nullptr || priest->Blood <= 0){
+        attack_guard_sn.clear();
+        return;
+    }
+
+    vector<int> alive_guard;
+    for (int sn : attack_guard_sn){
+        bool found = false;
+        for (const tagArmy& army : info.armies){
+            if (army.SN == sn && army.Blood > 0 && army.Sort != AT_PRIEST &&
+                army.Sort != AT_STONE_THROWER && sn != skirmisher_sn){
+                found = true;
+                break;
+            }
+        }
+        if (found) alive_guard.push_back(sn);
+    }
+    attack_guard_sn = alive_guard;
+
+    while ((int)attack_guard_sn.size() < 5){
+        int candidate = -1;
+        double best = 1e18;
+        for (const tagArmy& army : info.armies){
+            if (army.Blood <= 0 || army.Sort == AT_PRIEST ||
+                army.Sort == AT_STONE_THROWER || army.SN == skirmisher_sn ||
+                (leader != nullptr && army.SN == leader->SN)) continue;
+            bool used = false;
+            for (int sn : attack_guard_sn){
+                if (sn == army.SN){ used = true; break; }
+            }
+            if (used) continue;
+            double d = find_distance(priest->BlockDR, priest->BlockUR,
+                                     army.BlockDR, army.BlockUR);
+            if (candidate < 0 || d < best){
+                candidate = army.SN;
+                best = d;
+            }
+        }
+        if (candidate < 0) break;
+        attack_guard_sn.push_back(candidate);
+    }
+
+    const int guard_dx[5] = {-2, 2, 0, 0, -2};
+    const int guard_dy[5] = { 0, 0,-2, 2, -2};
+    for (int i = 0; i < (int)attack_guard_sn.size() && i < 5; i++){
+        for (tagArmy& army : info.armies){
+            if (army.SN != attack_guard_sn[i] || army.Blood <= 0) continue;
+            int tx = safe(priest->BlockDR + guard_dx[i]);
+            int ty = safe(priest->BlockUR + guard_dy[i]);
+            if (army.NowState == HUMAN_STATE_IDLE &&
+                find_distance(army.BlockDR, army.BlockUR, tx, ty) > 2.5){
+                ai.HumanMove(army.SN, (tx + 0.5) * BLOCKSIDELENGTH,
+                             (ty + 0.5) * BLOCKSIDELENGTH);
+            }
+            break;
+        }
+    }
+}
+
+// 让己方投石车优先攻击敌方投石车，目标保持到目标消失。
+static void focus_enemy_siege(tagArmy* leader){
+    int target_sn = -1;
+    double best = 1e18;
+    const int from_x = leader ? leader->BlockDR : center_x;
+    const int from_y = leader ? leader->BlockUR : center_y;
+    for (const tagArmy& enemy : info.enemy_armies){
+        if (enemy.Sort != AT_STONE_THROWER || enemy.Blood <= 0) continue;
+        double d = find_distance(from_x, from_y, enemy.BlockDR, enemy.BlockUR);
+        if (target_sn < 0 || d < best){
+            target_sn = enemy.SN;
+            best = d;
+        }
+    }
+    if (target_sn < 0) return;
+    for (tagArmy& army : info.armies){
+        if (army.Sort == AT_STONE_THROWER && army.Blood > 0 &&
+            army.NowState == HUMAN_STATE_IDLE){
+            ai.HumanAction(army.SN, target_sn);
+        }
+    }
+}
+
+// 对已发现的敌方投石车追加定点打击，避免己方投石车因射程或路径问题停火。
+static void pinpoint_enemy_siege(tagArmy* leader){
+    static int last_target_sn = -1;
+    static int last_strike_frame = -100000;
+    int target_sn = -1;
+    int target_x = -1, target_y = -1;
+    double best = 1e18;
+    const int from_x = leader ? leader->BlockDR : center_x;
+    const int from_y = leader ? leader->BlockUR : center_y;
+    for (const tagArmy& enemy : info.enemy_armies){
+        if (enemy.Sort != AT_STONE_THROWER || enemy.Blood <= 0) continue;
+        double d = find_distance(from_x, from_y, enemy.BlockDR, enemy.BlockUR);
+        if (target_sn < 0 || d < best){
+            target_sn = enemy.SN;
+            target_x = enemy.BlockDR;
+            target_y = enemy.BlockUR;
+            best = d;
+        }
+    }
+    if (target_sn < 0) return;
+    if (target_sn == last_target_sn && info.GameFrame - last_strike_frame < 24) return;
+    for (const tagArmy& army : info.armies){
+        if (army.Sort != AT_STONE_THROWER || army.Blood <= 0) continue;
+        ai.PinPointStrike(army.SN, (target_x + 0.5) * BLOCKSIDELENGTH,
+                          (target_y + 0.5) * BLOCKSIDELENGTH);
+    }
+    last_target_sn = target_sn;
+    last_strike_frame = info.GameFrame;
+}
+
+// 祭司优先转换投石车，其次转换高生命值单位，再回退到普通远程单位。
+static void priest_priority_convert(tagArmy* priest){
+    if (!assault_started || priest == nullptr || priest->Blood <= 0 ||
+        priest->NowState != HUMAN_STATE_IDLE || priest->ConvertCooldown > 0) return;
+    int target_sn = -1;
+    double best = -1e18;
+    for (const tagArmy& enemy : info.enemy_armies){
+        double d = find_distance(priest->BlockDR, priest->BlockUR,
+                                 enemy.BlockDR, enemy.BlockUR);
+        if (d > double(DIS_PRIEST)) continue;
+        double score = -d;
+        if (enemy.Sort == AT_STONE_THROWER) score += 10000.0;
+        score += double(enemy.Blood) * 0.05;
+        if (is_enemy_ranged(enemy)) score += 20.0;
+        if (target_sn < 0 || score > best){
+            target_sn = enemy.SN;
+            best = score;
+        }
+    }
+    if (target_sn >= 0) ai.HumanAction(priest->SN, target_sn);
+}
+
 static int defend_frame_no = -1;
 static const double SIEGE_CONVERT_BONUS = 1000.0;
 
@@ -1957,11 +2096,11 @@ void army_prepare(){
         }
         // 3) 五个模块都升满 -> 允许进攻
         if (!stock_advance){
-            bool all = true;
+            int count = 0;
             for (int i = 0; i < 5; i++){
-                if (stock_ok[i] < STOCK_MAX[i]){ all = false; break; }
+                if (stock_ok[i] >= STOCK_MAX[i]){count++;}
             }
-            if (all) stock_advance = 1;
+            if (count >= 3) stock_advance = 1;
         }
     }
 }
@@ -2075,6 +2214,14 @@ void attack(){
 
     // ③ 交战线：enemy_armies 带着一段时间的"见过就算看得见"记忆，
     //    所以不能"有敌人就全军出击"，只有敌人真的凑到队长跟前才算进攻
+    // 发现敌情后先按仓库状态机和人口规模集结。集结完成前不让原有交战、拆家
+    // 命令提前触发；没有敌情时继续执行下面原封不动的队长探路逻辑。
+    bool rally_waiting = false;
+    if (stock_advance && (int)info.armies.size() >= ASSAULT_MIN_ARMY &&
+        last_enemy_contact_x >= 0){
+        rally_waiting = !gather_army() && !assault_started;
+    }
+
     const double ATTACK_R = 12.0;                 // 大约一个祭司视野，队伍前后拉不开
     auto near_party = [&](int x, int y)->bool{
         if (leader){
@@ -2094,6 +2241,9 @@ void attack(){
     }
 
     // ④ 打起来了 -> 全体集火同一个目标（伤害集中、先秒一个），祭司单独处理（见 ⑤）
+    if (rally_waiting) return;
+    if (assault_started && run_skirmisher(leader)) return;
+
     if (in_battle){
         // 集火目标：正在打祭司的最优先，其次远程，最后离队长最近的；
         // 只要它还活着、还在队伍跟前就一直打它，不每帧换目标（换来换去等于没集火）
@@ -2132,6 +2282,8 @@ void attack(){
 
     // ⑤ 祭司：血 > 60 就加入战队、走在队伍最后面（负责转化）；
     //    血 ≤ 60（或没队长）就回家待着——走 priest_guard()：躲箭塔背后 / 塔没了回市镇中心 / 脱战回血
+    if (in_battle) focus_enemy_siege(leader);
+
     if (priest && leader && leader != priest && priest->Blood > 60){
         if (priest->NowState == HUMAN_STATE_IDLE){
             // 5.1 射程内有敌人且不在休整期 -> 转化
@@ -2221,6 +2373,11 @@ void attack(){
         priest_guard();      // 血少 / 没有队长 -> 回家、躲塔、脱战回血那套
     }
 
+    // 在原有祭司处理之后追加优先级：投石车、高血量单位、普通远程单位。
+    priest_priority_convert(priest);
+    maintain_priest_guard(priest, leader);
+    if (in_battle) pinpoint_enemy_siege(leader);
+
     if (in_battle) return;     // 打起来了就只打仗，不再走拆家/护卫/探路
 
     // 仓库科技没升完之前不主动进攻（上面 ④ 的还手和 ⑤ 的祭司守卫照常）；
@@ -2237,6 +2394,7 @@ void attack(){
         }
     }
     if (in_assault){
+        pinpoint_enemy_siege(leader);
         // 拆家也一样集火：所有人先拆同一座，拆掉再换下一座
         static int focus_b = -1;
         bool focus_ok = false;
@@ -2710,6 +2868,9 @@ void manage(){
         }
         if (fight && info.armies.size() >= ASSAULT_MIN_ARMY){
             attack();
+        }
+        if (!fight){
+            defend();
         }
         if (!buildFarmer.empty()){
             build(BUILDING_HOME, buildFarmer.back().BlockDR, buildFarmer.back().BlockUR, 2, 13, BUILD_HOUSE_WOOD);
