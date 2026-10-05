@@ -832,6 +832,167 @@ static bool is_enemy_ranged(tagArmy enemy){
         return false;
     }
 }
+
+// 某格能不能走：草原/浅滩，且没有建筑、资源挡路（我方单位允许借过）
+static bool can_pass(int x, int y){
+    int t = (*info.theMap)[x][y].type;
+    if (t != MAPPATTERN_GRASS && t != MAPPATTERN_SHOAL) return false;
+    if (my_map[x][y] >= 100 && my_map[x][y] < 300)     return false;
+    return true;
+}
+
+// 祭司统一处理（defend / dodge / attack 都走这里，不造新塔，只靠自己走位）：
+//   ① 射程内有敌人且不在休整期 -> 优先转化；
+//   ② 否则躲到"敌人 -> 箭塔 -> 祭司"一条线上（箭塔身后 3 格）；
+//      箭塔全没了就回市镇中心；没敌人就回两塔之间的家；
+//   ③ 站到位后再给身边残血的队友回血。
+void priest_guard(){
+    tagArmy* priest = nullptr;
+    for (tagArmy& army : info.armies){
+        if (army.Sort == AT_PRIEST){
+            priest = &army;
+            priest_SN = army.SN;
+            break;
+        }
+    }
+    if (priest == nullptr) return;
+    if (priest->NowState != HUMAN_STATE_IDLE) return;   // 正在转化/治疗/走路，不打断
+
+    // ① 能转化就转化
+    int convert_target = -1;
+    double best_score = 0;
+    if (priest->ConvertCooldown <= 0){
+        for (const tagArmy& enemy : info.enemy_armies){
+            double dis = find_distance(priest->BlockDR, priest->BlockUR, enemy.BlockDR, enemy.BlockUR);
+            if (dis > double(DIS_PRIEST)) continue;
+            double score = -dis;
+            if (enemy.WorkObjectSN == priest->SN) score += 100;   // 正在打自己的最优先
+            if (is_enemy_ranged(enemy))            score += 30;
+            if (convert_target == -1 || score > best_score){
+                convert_target = enemy.SN;
+                best_score = score;
+            }
+        }
+    }
+    if (convert_target != -1){
+        ai.HumanAction(priest->SN, convert_target);
+        return;
+    }
+
+    // ② 把附近所有敌人都当威胁收进来。只看最近/正在打自己的那一个，
+    //    会出现"躲开了这个、正好撞进另一个的射程"的情况
+    const double THREAT_R = 18.0;      // 这个范围内算威胁
+    const int FMAX = 24;
+    int foe_x[FMAX], foe_y[FMAX], foe_n = 0;
+    for (const tagArmy& enemy : info.enemy_armies){
+        if (foe_n >= FMAX) break;
+        if (find_distance(priest->BlockDR, priest->BlockUR, enemy.BlockDR, enemy.BlockUR) > THREAT_R) continue;
+        foe_x[foe_n] = enemy.BlockDR;
+        foe_y[foe_n] = enemy.BlockUR;
+        foe_n++;
+    }
+
+    // ③ 站位点
+    int hx = -1, hy = -1;
+    if (foe_n == 0){
+        hx = safe_x; hy = safe_y;                  // 没敌人：待在家（两塔之间安全点）
+        if (hx <= 0 && hy <= 0){ hx = center_x; hy = center_y; }
+        if (!can_pass(hx, hy)){                    // 家那格被占就找旁边的空地
+            bool found = false;
+            for (int r = 1; r <= 4 && !found; r++){
+                for (int dx = -r; dx <= r && !found; dx++){
+                    for (int dy = -r; dy <= r; dy++){
+                        if (abs(dx) != r && abs(dy) != r) continue;
+                        int tx = safe(hx + dx), ty = safe(hy + dy);
+                        if (can_pass(tx, ty)){ hx = tx; hy = ty; found = true; break; }
+                    }
+                }
+            }
+        }
+    }else{
+        // 已完工的塔（最多记 4 座）取格中心，顺便算出每个敌人离最近的塔多远
+        int tw_x[4], tw_y[4], tw_n = 0;
+        for (tagBuilding& b : info.buildings){
+            if (b.Type != BUILDING_ARROWTOWER) continue;
+            if (b.Percent < 100) continue;         // 没造完的塔不能当掩体
+            if (tw_n >= 4) break;
+            tw_x[tw_n] = b.BlockDR + 1;            // 2x2 箭塔的中心
+            tw_y[tw_n] = b.BlockUR + 1;
+            tw_n++;
+        }
+        double tow_dis[FMAX];
+        for (int i = 0; i < foe_n; i++){
+            tow_dis[i] = 1e9;
+            for (int t = 0; t < tw_n; t++){
+                double d = find_distance(tw_x[t], tw_y[t], foe_x[i], foe_y[i]);
+                if (d < tow_dis[i]) tow_dis[i] = d;
+            }
+        }
+
+        // 在塔周围（没塔就在市镇中心周围）撒一圈候选点，挑
+        // "离最近的敌人最远 + 有塔挡在前面 + 别离家太远"的那个点
+        double best_score = -1e18;
+        auto irnd = [](double v)->int{ return int(v + (v >= 0 ? 0.5 : -0.5)); };
+        auto try_cell = [&](int cx, int cy, double stay_bonus){
+            if (!can_pass(cx, cy)) return;
+            // 只站在箭塔射程圈里（没塔时 in_tower_cover 返回 true，不受限）。
+            // 半径取"射程-1"：贴上来打祭司的近战兵离它最多再差 1 格，
+            // 这样连贴脸的敌人也在塔射程内，塔才真打得到
+            if (!in_tower_cover(cx, cy, (int)double(DIS_ARROWTOWER) - 1)) return;
+            double d_min = 1e9;
+            int shield = 0;
+            for (int i = 0; i < foe_n; i++){
+                double d = find_distance(cx, cy, foe_x[i], foe_y[i]);
+                if (d < d_min) d_min = d;
+                if (tow_dis[i] < d) shield++;      // 塔比这个点更靠近该敌人 -> 塔挡在前面
+            }
+            double score = d_min + shield * 1.5
+                         - find_distance(cx, cy, center_x, center_y) * 0.2
+                         + stay_bonus;
+            if (score > best_score){ best_score = score; hx = cx; hy = cy; }
+        };
+        for (int t = 0; t < tw_n; t++){
+            for (int r = 2; r <= 4; r++){
+                for (int a = 0; a < 16; a++){
+                    double rad = a * 3.14159265 / 8.0;
+                    try_cell(safe(tw_x[t] + irnd(cos(rad) * r)),
+                             safe(tw_y[t] + irnd(sin(rad) * r)), 0);
+                }
+            }
+        }
+        for (int r = 1; r <= 4; r++){              // 市中心周围也撒一圈（塔被拆光了就靠这个）
+            for (int a = 0; a < 16; a++){
+                double rad = a * 3.14159265 / 8.0;
+                try_cell(safe(center_x + irnd(cos(rad) * r)),
+                         safe(center_y + irnd(sin(rad) * r)), 0);
+            }
+        }
+        try_cell(priest->BlockDR, priest->BlockUR, 0.5);   // 原地不动加一点分，免得来回抖
+        if (hx < 0){ hx = center_x; hy = center_y; }       // 实在没地方站就回市镇中心
+    }
+
+    // ④ 没到位先走位；到位后回血
+    if (find_distance(priest->BlockDR, priest->BlockUR, hx, hy) > 2){
+        ai.HumanMove(priest->SN, (hx + 0.5) * 35.5, (hy + 0.5) * 35.5);
+        return;
+    }
+    int heal_target = -1;
+    double heal_score = 0;
+    for (tagArmy& army : info.armies){
+        if (army.Sort == AT_PRIEST) continue;
+        if (army.Blood >= army.MaxBlood) continue;
+        if (!in_tower_cover(army.BlockDR, army.BlockUR, 7)) continue;   // 治疗目标也留在塔圈内
+        double dis = find_distance(priest->BlockDR, priest->BlockUR, army.BlockDR, army.BlockUR);
+        if (dis > double(DIS_PRIEST)) continue;
+        double miss = 1.0 - double(army.Blood) / double(army.MaxBlood);
+        double score = miss * 10.0 - dis;                               // 越残、越近越优先
+        if (heal_target == -1 || score > heal_score){
+            heal_target = army.SN;
+            heal_score = score;
+        }
+    }
+    if (heal_target != -1) ai.HumanAction(priest->SN, heal_target);
+}
 // 防御函数
 void defend(){
     int protect_priest = 0;
@@ -878,77 +1039,42 @@ void defend(){
         if (target != -1) ai.HumanAction(tower.SN, target);    // 新锁定/换目标（会自动撤销旧关系）
         else if (tower.Project != -1) ai.BuildingAction(tower.SN, 0);   // 目标已出射程 -> 撤销瞄准
     }
-    // ② 军队：同样只遍历视野内的敌人；只在空闲时才下命令，避免打断已在执行的攻击 -- 优先进攻远程单位
+    // ② 军队：同样只遍历视野内的敌人；只在空闲时才下命令，避免打断已在执行的攻击
+    //    （祭司不在这里处理，统一交给 priest_guard()：能转化就转化，否则躲箭塔背后）
     for (tagArmy& army : info.armies){
+        if (army.Sort == AT_PRIEST) continue;
         if (army.NowState != HUMAN_STATE_IDLE) continue;
-        if (army.Sort == AT_PRIEST && army.ConvertCooldown > 0) continue;   // 休整期不下转化令
         int target = -1;
-        int best_d2 = 4;
-        double best_score = 0;              // 祭司打分用
         for (const tagArmy& enemy : info.enemy_armies){
-            const int dx = enemy.BlockDR - army.BlockDR;
-            const int dy = enemy.BlockUR - army.BlockUR;
-            const int d2 = dx * dx + dy * dy;
-            if (army.Sort == AT_PRIEST){
-                // 以祭司自身为圆心、卡转化射程，只在射程内选目标（保证祭司原地起手、不追出去）
-                double dis = find_distance(army.BlockDR, army.BlockUR, enemy.BlockDR, enemy.BlockUR);
-                if (dis > double(DIS_PRIEST)) continue;
-                double score = -dis;
-                if (enemy.WorkObjectSN == army.SN) score += 100;   // 正在打祭司的最优先
-                if (is_enemy_ranged(enemy))        score += 30;    // 远程威胁次优先
-                if (target == -1 || score > best_score){
-                    target = enemy.SN;
-                    best_score = score;
-                }
-            }else{
-                if (protect_priest == 1){
-                    if (enemy.WorkObjectSN == priest_SN && is_enemy_ranged(enemy)){
-                        if (target == -1){
-                            target = enemy.SN;
-                        }
-                    }
-                }else if (protect_priest == 2){
-                    if (enemy.WorkObjectSN == priest_SN && target == -1){
-                        target = enemy.SN;
-                    }
-                }else{
+            if (protect_priest == 1){
+                if (enemy.WorkObjectSN == priest_SN && is_enemy_ranged(enemy)){
                     if (target == -1){
                         target = enemy.SN;
                     }
+                }
+            }else if (protect_priest == 2){
+                if (enemy.WorkObjectSN == priest_SN && target == -1){
+                    target = enemy.SN;
+                }
+            }else{
+                if (target == -1){
+                    target = enemy.SN;
                 }
             }
         }
         if (target != -1) ai.HumanAction(army.SN, target);
     }
-    // ③ 祭司：在脱战的时候给各兵种回血（治疗允许移动，但目标必须落在箭塔保护圈内）
-    static int priest_x = 0, priest_y = 0;
+    // ③ 军队：在脱战的时候围着祭司
     if (info.enemy_armies.empty()){
-        for (tagArmy& priest : info.armies){
-            if (priest.Sort == AT_PRIEST && priest.NowState == HUMAN_STATE_IDLE){
-                int heal_target = -1;
-                double heal_score = 0;
-                for (tagArmy& army : info.armies){
-                    if (army.Sort == AT_PRIEST) continue;
-                    if (army.Blood >= army.MaxBlood) continue;
-                    if (!in_tower_cover(army.BlockDR, army.BlockUR, 7)) continue;   // 塔射程7 - 贴身1 = 6
-                    double dis = find_distance(priest.BlockDR, priest.BlockUR, army.BlockDR, army.BlockUR);
-                    double miss = 1.0 - double(army.Blood) / double(army.MaxBlood);
-                    double score = miss * 10.0 - dis;                               // 越残、越近越优先
-                    if (heal_target == -1 || score > heal_score){
-                        heal_target = army.SN;
-                        heal_score = score;
-                    }
-                }
-                if (heal_target != -1) ai.HumanAction(priest.SN, heal_target);
-                priest_x = priest.BlockDR;
-                priest_y = priest.BlockUR;
+        int priest_x = -1, priest_y = -1;
+        for (tagArmy& army : info.armies){
+            if (army.Sort == AT_PRIEST){
+                priest_x = army.BlockDR;
+                priest_y = army.BlockUR;
                 break;
             }
         }
-    }
-    // ④ 军队：在脱战的时候围着祭司
-    if (info.enemy_armies.empty()){
-        if (priest_x || priest_y){
+        if (priest_x >= 0 && priest_y >= 0){
             const int dx4[4] = { 0,  0, -1, 1};
             const int dy4[4] = {-1,  1,  0, 0};
             int idx = 0;
@@ -964,6 +1090,11 @@ void defend(){
                 ai.HumanMove(army.SN, tx * 35.5, ty * 35.5);
             }
         }
+    }
+    // ④ 祭司：统一处理（有敌人先转化，否则躲箭塔背后/回市镇中心，站到位再回血）
+    //    第一阶段人少时祭司要出去探路（explore），这里不抢它的操作
+    if (!(now_stage == STAGE_FIRST && int(info.Human_Num) < 16)){
+        priest_guard();
     }
 
 }
@@ -983,59 +1114,111 @@ void get_explore_point(int idx, double& px, double& py){
     px = safe(center_x + DIR8[idx][0] * EXPLORE_RADIUS);
     py = safe(center_y + DIR8[idx][1] * EXPLORE_RADIUS);
 }
+// 走访资源用的状态：这一轮已经走到的资源 SN / 当前目标 / 卡死检测
+static std::set<int> visit_done;        // 这一轮已经走到的资源 SN
+static int visit_target_sn = -1;        // 当前要去的资源 SN
+static double visit_stuck_x = -1;       // 上一帧祭司所在格（卡死检测）
+static double visit_stuck_y = -1;
+static int visit_stuck_cnt = 0;
+// 祭司探路（两个思路合成）：优先挨个走访看得见的资源；一个都没得走访时，退回原来的 8 方向巡逻
 void explore(){
     // 1. 找祭司
-       tagArmy* flamen = nullptr;
-       for (tagArmy& army : info.armies){
-           if (army.Sort == AT_PRIEST){
-               flamen = &army;
-               priest_SN = army.SN;
-               break;
-           }
-       }
-       if (flamen == nullptr) return;   // 还没祭司，直接返回
+    tagArmy* flamen = nullptr;
+    for (tagArmy& army : info.armies){
+        if (army.Sort == AT_PRIEST){
+            flamen = &army;
+            priest_SN = army.SN;
+            break;
+        }
+    }
+    if (flamen == nullptr) return;   // 还没祭司，直接返回
 
-       // 2. 当前巡逻点
-       double tx, ty;
-       get_explore_point(explore_index, tx, ty);
+    double tx = -1, ty = -1;
 
-       // 当前点不可用 -> 顺时针换方向，最多试 8 次
-       int tries = 0;
-       while (((*info.theMap)[int(tx)][int(ty)].type != MAPPATTERN_GRASS || my_map[(int)tx][(int)ty] != 0) && tries < 8){
-           explore_index = (explore_index + 1) % 8;
-           get_explore_point(explore_index, tx, ty);
-           tries++;
-       }
+    // 2. 挑一个还没走访过的资源（一轮走完就清空记录重来，这一轮新探到的资源会被带上）
+    if ((int)visit_done.size() >= (int)info.resources.size()){
+        visit_done.clear();
+        visit_target_sn = -1;
+    }
+    tagResource* target = nullptr;
+    for (tagResource& resource : info.resources){
+        if (resource.SN == visit_target_sn){
+            target = &resource;
+            break;
+        }
+    }
+    if (target == nullptr){
+        double best = -1;
+        for (tagResource& resource : info.resources){
+            if (visit_done.count(resource.SN)) continue;
+            double d = find_distance(flamen->BlockDR, flamen->BlockUR, resource.BlockDR, resource.BlockUR);
+            if (best < 0 || d < best){
+                best = d;
+                target = &resource;
+            }
+        }
+        if (target != nullptr){
+            visit_target_sn = target->SN;
+            explore_last_x = -1;      // 换目标了，强制重新下发
+            explore_last_y = -1;
+        }
+    }
 
-       // 8 个方向都不可用 -> 回中心
-       if (tries >= 8){
-           tx = center_x;
-           ty = center_y;
-       }
+    if (target != nullptr){
+        // 2.1 走访资源：走到就记下来，下一帧自动挑下一个
+        tx = target->BlockDR;
+        ty = target->BlockUR;
+        if (fabs(flamen->BlockDR - visit_stuck_x) < 0.5 && fabs(flamen->BlockUR - visit_stuck_y) < 0.5){
+            visit_stuck_cnt++;
+        }else{
+            visit_stuck_cnt = 0;
+            visit_stuck_x = flamen->BlockDR;
+            visit_stuck_y = flamen->BlockUR;
+        }
+        if (visit_stuck_cnt >= 12){       // 连着十几帧没挪窝（资源在海对面/被围住）-> 当作走到过，换下一个
+            visit_done.insert(visit_target_sn);
+            visit_target_sn = -1;
+            visit_stuck_cnt = 0;
+            return;
+        }
+        if (find_distance(flamen->BlockDR, flamen->BlockUR, tx, ty) <= 3){
+            visit_done.insert(target->SN);
+            visit_target_sn = -1;
+            visit_stuck_cnt = 0;
+            return;
+        }
+    }else{
+        // 2.2 没有可走访的资源 -> 原来的 8 方向巡逻
+        get_explore_point(explore_index, tx, ty);
+        int tries = 0;
+        while (((*info.theMap)[int(tx)][int(ty)].type != MAPPATTERN_GRASS || my_map[(int)tx][(int)ty] != 0) && tries < 8){
+            explore_index = (explore_index + 1) % 8;
+            get_explore_point(explore_index, tx, ty);
+            tries++;
+        }
+        if (tries >= 8){                  // 8 个方向都不可用 -> 回中心
+            tx = center_x;
+            ty = center_y;
+        }
+        if (find_distance(flamen->BlockDR, flamen->BlockUR, tx, ty) <= 3){
+            explore_index = (explore_index + 1) % 8;   // 到达 -> 切换到下一个巡逻点
+            get_explore_point(explore_index, tx, ty);
+        }
+    }
 
-       // 3. 判断是否到达当前点（用格子坐标算距离）
-       double dist = find_distance(flamen->BlockDR, flamen->BlockUR, tx, ty);
-       if (dist <= 3){
-           // 到达 -> 切换到下一个巡逻点
-           explore_index = (explore_index + 1) % 8;
-           get_explore_point(explore_index, tx, ty);
-       }
+    // 3. 目标点和上次一样，但祭司可能已经停了（被打断等）-> 补一次指令
+    if (fabs(tx - explore_last_x) < 0.01 && fabs(ty - explore_last_y) < 0.01){
+        if (flamen->NowState == HUMAN_STATE_IDLE){
+            ai.HumanMove(flamen->SN, tx* 35.5, ty* 35.5);
+        }
+        return;
+    }
 
-       // 4. 如果目标点和上次下发的一样，且祭司正在走，就不用重复下令
-       if (fabs(tx - explore_last_x) < 0.01 && fabs(ty - explore_last_y) < 0.01){
-           // 目标没变，但祭司可能已经停了（被打断等），补一次指令
-           if (flamen->NowState == HUMAN_STATE_IDLE){
-               ai.HumanMove(flamen->SN, tx* 35.5, ty* 35.5);
-           }
-           return;
-       }
-
-       // 5. 下发新目标
-       ai.DebugText("祭司大人要走到 " + QString::number(tx) + "," + QString::number(ty));
-       ai.HumanMove(flamen->SN, tx* 35.5, ty* 35.5);
-       explore_last_x = tx;
-       explore_last_y = ty;
-
+    // 4. 下发新目标
+    ai.DebugText("祭司大人要走到 " + QString::number(tx) + "," + QString::number(ty));
+    ai.HumanMove(flamen->SN, tx* 35.5, ty* 35.5);
+    explore_last_x = tx;
+    explore_last_y = ty;
 }
 // 祭司逃跑策略
 int arrow_allowed = 0;
@@ -1062,6 +1245,9 @@ void dodge(){
     }
     if (!found){
         ai.DebugText("没有箭塔我跑什么跑");
+        safe_x = center_x;      // 没塔就把"家"记成市镇中心
+        safe_y = center_y;
+        priest_guard();         // 祭司自己判断：有敌人又没塔 -> 回市镇中心
         return;
     }  // 没有箭塔就别乱跑，或者直接躲回 center
     if ((x1 && y1) && (x2 && y2)){
@@ -1080,19 +1266,9 @@ void dodge(){
     safe_x = base_x;
     safe_y = base_y;
 
-    // 2. 目标点用细节坐标，先计算相关偏移
-    double target_x = safe(base_x * 35.7);
-    double target_y = safe(base_y * 35.7);
-
-    for (tagArmy& army : info.armies){
-        if (army.Sort == AT_PRIEST && army.NowState == HUMAN_STATE_IDLE){
-            // 距离目标还远才移动，避免每帧重复下令
-            if (find_distance(army.BlockDR, army.BlockUR, base_x, base_y) > 1.0){
-                ai.HumanMove(army.SN, target_x, target_y);
-            }
-            break;
-        }
-    }
+    // 祭司统一处理：能转化就转化，否则躲到"敌人 -> 箭塔 -> 祭司"一条线上（塔后 3 格），
+    // 站到位再回血；塔没了就回市镇中心
+    priest_guard();
 }
 void army_prepare(){
     int army_count = 0;
@@ -1279,19 +1455,51 @@ void attack(){
     }
     if (leader == nullptr) leader = priest;      // 还没出骑兵，只能先让祭司顶一下
 
-    // 该格子能不能走：草原/浅滩，且没有建筑、资源挡路（我方单位允许借过）
-    auto walkable = [](int x, int y)->bool{
-        int t = (*info.theMap)[x][y].type;
-        if (t != MAPPATTERN_GRASS && t != MAPPATTERN_SHOAL) return false;
-        if (my_map[x][y] >= 100 && my_map[x][y] < 300)   return false;
-        return true;
-    };
+    // （能不能走统一用 can_pass()，见文件上方）
 
-    // ② 最终目的地：猜敌方市镇中心在我方市镇中心关于地图中心的对称点上
+    // ② 探路目标点：以 aim（市镇中心的中心对称点，猜的敌方老家）当原点把地图分成四个象限，
+    //    每个象限取最远的地图顶点（四个角），再按"离家由近到远"排队。
+    //    这样四个顶点正好覆盖四个象限，而且每次都是朝远离市镇中心的方向推进。
     static int aim_x = -1, aim_y = -1;
+    static int wp_list[4][2];
+    static int wp_cnt = 0;
     if (aim_x < 0){
         aim_x = safe(MAP_L - 1 - center_x);
         aim_y = safe(MAP_U - 1 - center_y);
+    }
+    if (wp_cnt == 0){
+        const int vx[4] = {0, 0, MAP_L - 1, MAP_L - 1};
+        const int vy[4] = {0, MAP_U - 1, 0, MAP_U - 1};
+        for (int sx = -1; sx <= 1; sx += 2){                 // 四个象限
+            for (int sy = -1; sy <= 1; sy += 2){
+                int best = -1;
+                double best_dis = 0;
+                for (int c = 0; c < 4; c++){
+                    int qx = (vx[c] >= aim_x) ? 1 : -1;      // 顶点落在 aim 的哪个象限
+                    int qy = (vy[c] >= aim_y) ? 1 : -1;
+                    if (qx != sx || qy != sy) continue;
+                    double d = find_distance(vx[c], vy[c], center_x, center_y);
+                    if (best < 0 || d > best_dis){ best = c; best_dis = d; }   // 该象限里离家最远的顶点
+                }
+                if (best >= 0 && wp_cnt < 4){
+                    wp_list[wp_cnt][0] = vx[best];
+                    wp_list[wp_cnt][1] = vy[best];
+                    wp_cnt++;
+                }
+            }
+        }
+        for (int i = 0; i < wp_cnt - 1; i++){                // 离家由近到远排序
+            for (int j = 0; j < wp_cnt - 1 - i; j++){
+                if (find_distance(wp_list[j][0], wp_list[j][1], center_x, center_y) >
+                    find_distance(wp_list[j + 1][0], wp_list[j + 1][1], center_x, center_y)){
+                    int tx = wp_list[j][0], ty = wp_list[j][1];
+                    wp_list[j][0] = wp_list[j + 1][0];
+                    wp_list[j][1] = wp_list[j + 1][1];
+                    wp_list[j + 1][0] = tx;
+                    wp_list[j + 1][1] = ty;
+                }
+            }
+        }
     }
 
     // ③ 交战线：enemy_armies 带着一段时间的"见过就算看得见"记忆，
@@ -1314,82 +1522,48 @@ void attack(){
         }
     }
 
-    // ④ 打起来了 -> 其他兵种一起上，祭司在射程内负责转化
+    // ④ 打起来了 -> 全体集火同一个目标（伤害集中、先秒一个），祭司单独处理（见 ⑤）
     if (in_battle){
-        for (tagArmy& army : info.armies){
-            if (army.NowState != HUMAN_STATE_IDLE) continue;
-            if (army.Sort == AT_PRIEST && army.ConvertCooldown > 0) continue;   // 休整期不下转化令
-            int target = -1;
+        // 集火目标：正在打祭司的最优先，其次远程，最后离队长最近的；
+        // 只要它还活着、还在队伍跟前就一直打它，不每帧换目标（换来换去等于没集火）
+        static int focus_sn = -1;
+        bool focus_ok = false;
+        for (const tagArmy& enemy : info.enemy_armies){
+            if (enemy.SN == focus_sn && near_party(enemy.BlockDR, enemy.BlockUR)){
+                focus_ok = true;
+                break;
+            }
+        }
+        if (!focus_ok){
+            focus_sn = -1;
             double best_score = 0;
-            if (army.Sort == AT_PRIEST){
-                // 祭司：以自身为圆心卡转化射程，优先转化正在打自己的、其次是远程敌人
-                for (const tagArmy& enemy : info.enemy_armies){
-                    double dis = find_distance(army.BlockDR, army.BlockUR, enemy.BlockDR, enemy.BlockUR);
-                    if (dis > double(DIS_PRIEST)) continue;
-                    double score = -dis;
-                    if (enemy.WorkObjectSN == army.SN) score += 100;
-                    if (is_enemy_ranged(enemy))        score += 30;
-                    if (target == -1 || score > best_score){
-                        target = enemy.SN;
-                        best_score = score;
-                    }
-                }
-            }else{
-                // 其它兵种：只打凑上来的那批，优先进攻正在打祭司的，其次远程，最后最近的
-                for (const tagArmy& enemy : info.enemy_armies){
-                    if (!near_party(enemy.BlockDR, enemy.BlockUR)) continue;
-                    const int dx = enemy.BlockDR - army.BlockDR;
-                    const int dy = enemy.BlockUR - army.BlockUR;
-                    double score = -double(dx * dx + dy * dy);
-                    if (enemy.WorkObjectSN == priest_SN) score += 200;   // 谁打主c先打谁
-                    if (is_enemy_ranged(enemy))          score += 50;
-                    if (target == -1 || score > best_score){
-                        target = enemy.SN;
-                        best_score = score;
-                    }
+            int from_x = leader ? leader->BlockDR : center_x;
+            int from_y = leader ? leader->BlockUR : center_y;
+            for (const tagArmy& enemy : info.enemy_armies){
+                if (!near_party(enemy.BlockDR, enemy.BlockUR)) continue;
+                double score = -find_distance(from_x, from_y, enemy.BlockDR, enemy.BlockUR);
+                if (enemy.WorkObjectSN == priest_SN) score += 200;   // 谁打祭司先集火谁
+                if (is_enemy_ranged(enemy))          score += 50;
+                if (focus_sn == -1 || score > best_score){
+                    focus_sn = enemy.SN;
+                    best_score = score;
                 }
             }
-            if (target != -1) ai.HumanAction(army.SN, target);
         }
-        return;
+        if (focus_sn != -1){
+            for (tagArmy& army : info.armies){
+                if (army.Sort == AT_PRIEST) continue;               // 祭司放到 ⑤ 里单独处理
+                if (army.NowState != HUMAN_STATE_IDLE) continue;
+                ai.HumanAction(army.SN, focus_sn);                  // 所有人同一个目标
+            }
+        }
     }
 
-    // ⑤ 脱战：祭司待在家里（离家远就先走回去），到家后给身边残血的队友回血
-    if (priest && priest->NowState == HUMAN_STATE_IDLE){
-        int hx = safe_x, hy = safe_y;      // 家：dodge() 算出来的两塔之间安全点
-        if (hx <= 0 && hy <= 0){ hx = center_x; hy = center_y; }
-        if (!walkable(hx, hy)){            // 家那格被建筑占着，就找旁边的空地
-            bool found = false;
-            for (int r = 1; r <= 4 && !found; r++){
-                for (int dx = -r; dx <= r && !found; dx++){
-                    for (int dy = -r; dy <= r; dy++){
-                        if (abs(dx) != r && abs(dy) != r) continue;
-                        int tx = safe(hx + dx), ty = safe(hy + dy);
-                        if (walkable(tx, ty)){ hx = tx; hy = ty; found = true; break; }
-                    }
-                }
-            }
-        }
-        if (find_distance(priest->BlockDR, priest->BlockUR, hx, hy) > 4){
-            ai.HumanMove(priest->SN, (hx + 0.5) * 35.5, (hy + 0.5) * 35.5);   // 回家
-        }else{
-            int heal_target = -1;
-            double heal_score = 0;
-            for (tagArmy& army : info.armies){
-                if (army.Sort == AT_PRIEST) continue;
-                if (army.Blood >= army.MaxBlood) continue;
-                double dis = find_distance(priest->BlockDR, priest->BlockUR, army.BlockDR, army.BlockUR);
-                if (dis > double(DIS_PRIEST)) continue;
-                double miss = 1.0 - double(army.Blood) / double(army.MaxBlood);
-                double score = miss * 10.0 - dis;                    // 越残、越近越优先
-                if (heal_target == -1 || score > heal_score){
-                    heal_target = army.SN;
-                    heal_score = score;
-                }
-            }
-            if (heal_target != -1) ai.HumanAction(priest->SN, heal_target);
-        }
-    }
+    // ⑤ 祭司：统一交给 priest_guard()——能转化就转化，否则躲箭塔背后（塔没了回市镇中心），
+    //    站到位再给身边残血的队友回血；只靠祭司自己走位，不造新塔。
+    priest_guard();
+
+    if (in_battle) return;     // 打起来了就只打仗，不再走拆家/护卫/探路
 
     // ⑥ 摸到敌方建筑 -> 除祭司外全军拆家（祭司留在后面回血）
     //    同样只看队伍跟前的目标，不然会隔着大半张地图去啃对面的老家
@@ -1401,19 +1575,35 @@ void attack(){
         }
     }
     if (in_assault){
-        for (tagArmy& army : info.armies){
-            if (army.Sort == AT_PRIEST) continue;
-            if (army.NowState != HUMAN_STATE_IDLE) continue;
-            int target = -1;
+        // 拆家也一样集火：所有人先拆同一座，拆掉再换下一座
+        static int focus_b = -1;
+        bool focus_ok = false;
+        for (const tagBuilding& b : info.enemy_buildings){
+            if (b.SN == focus_b && near_party(b.BlockDR, b.BlockUR)){
+                focus_ok = true;
+                break;
+            }
+        }
+        if (!focus_ok){
+            focus_b = -1;
             double best_dis = 0;
-            for (const tagBuilding& building : info.enemy_buildings){
-                double dis = find_distance(army.BlockDR, army.BlockUR, building.BlockDR, building.BlockUR);
-                if (target == -1 || dis < best_dis){
-                    target = building.SN;
+            int from_x = leader ? leader->BlockDR : center_x;
+            int from_y = leader ? leader->BlockUR : center_y;
+            for (const tagBuilding& b : info.enemy_buildings){
+                if (!near_party(b.BlockDR, b.BlockUR)) continue;
+                double dis = find_distance(from_x, from_y, b.BlockDR, b.BlockUR);
+                if (focus_b == -1 || dis < best_dis){
+                    focus_b = b.SN;
                     best_dis = dis;
                 }
             }
-            if (target != -1) ai.HumanAction(army.SN, target);
+        }
+        if (focus_b != -1){
+            for (tagArmy& army : info.armies){
+                if (army.Sort == AT_PRIEST) continue;
+                if (army.NowState != HUMAN_STATE_IDLE) continue;
+                ai.HumanAction(army.SN, focus_b);   // 所有人同一个建筑
+            }
         }
         return;
     }
@@ -1432,18 +1622,19 @@ void attack(){
             int tx = safe(leader->BlockDR + dx8[idx % 8] * r);
             int ty = safe(leader->BlockUR + dy8[idx % 8] * r);
             idx++;
-            if (!walkable(tx, ty)) continue;                      // 站位不可用就不挤过去
+            if (!can_pass(tx, ty)) continue;                      // 站位不可用就不挤过去
             if (find_distance(army.BlockDR, army.BlockUR, tx, ty) < 5) continue;   // 已经到位
             ai.HumanMove(army.SN, (tx + 0.5) * 35.5, (ty + 0.5) * 35.5);          // 走格中心，避免卡在两格交界
         }
     }
 
-    // ⑧ 队长（骑兵）探路：一段一段朝目的地走，每段先定落脚点再直接过去（步长拉长，不逐格挪）。
-    //    目标点默认就是市镇中心的中心对称点（猜的敌方老家）；
-    //    每走一段停下来等后面的队伍跟上，直线被挡住时才换个落脚点绕开。
+    // ⑧ 队长（骑兵）探路：把上面那四个顶点一个个去。每段朝当前顶点跨一大步（STEP 格）定落脚点，
+    //    走一段停下来等队伍跟上；落脚点优先选"离家更远"的方向，被挡死了才退而求其次。
     if (leader && leader->NowState == HUMAN_STATE_IDLE){
-        static int wp_x = -1, wp_y = -1;      // 当前落脚点（<0 表示没有，直接奔目的地）
+        static int hop_x = -1, hop_y = -1;    // 本段的中间落脚点
+        static int wp_idx = 0;                // 走到第几个顶点了
         static int wait_cnt = 0;              // 等队伍等了多少帧
+        static int wp_timer = 0;              // 当前顶点耗了多少帧
         static int stuck = 0;                 // 连着多少帧没挪窝
         static int last_bx = -1, last_by = -1;
         const int STEP = 10;                  // 每段步长（格）
@@ -1463,85 +1654,112 @@ void attack(){
         auto line_ok = [&](int x0, int y0, int x1, int y1)->bool{
             int n = abs(x1 - x0);
             if (abs(y1 - y0) > n) n = abs(y1 - y0);
-            if (n == 0) return walkable(x0, y0);
+            if (n == 0) return can_pass(x0, y0);
             for (int i = 0; i <= n; i++){
                 int px = safe(x0 + (x1 - x0) * i / n);
                 int py = safe(y0 + (y1 - y0) * i / n);
-                if (!walkable(px, py)) return false;
+                if (!can_pass(px, py)) return false;
             }
             return true;
         };
 
-        bool at_aim = (abs(bx - aim_x) <= 2 && abs(by - aim_y) <= 2);
-        bool at_wp  = (wp_x >= 0 && abs(bx - wp_x) <= 2 && abs(by - wp_y) <= 2);
-        bool hold = false;                    // 队伍没跟上，先站着等
-        bool pick_wp = false;
-        if (at_aim){
-            wp_x = wp_y = -1;                 // 到目的地了，原地等敌人
-        }else if (wp_x < 0 || at_wp){
-            int behind = 0;                   // 有多少队友还掉在后面
-            for (tagArmy& army : info.armies){
-                if (&army == leader) continue;
-                if (army.Sort == AT_PRIEST) continue;
-                if (find_distance(army.BlockDR, army.BlockUR, bx, by) > GATHER_R) behind++;
-            }
-            if (behind > 0 && wait_cnt < 60){
-                hold = true;                  // 等队伍跟上（最多等 60 帧，免得被卡住的兵拖死）
-                wait_cnt++;
-            }else{
-                wait_cnt = 0;
-                pick_wp = true;               // 队伍齐了，定下一段的落脚点
-            }
-        }else if (stuck > 30){
-            pick_wp = true;                   // 直线撞死了 -> 换个落脚点绕过去
+        // 走到当前顶点就换下一个；太久到不了（比如顶点落在水里）也跳过，保证四个都走一遍
+        wp_timer++;
+        if (wp_idx < wp_cnt &&
+            abs(bx - wp_list[wp_idx][0]) <= 2 && abs(by - wp_list[wp_idx][1]) <= 2){
+            wp_idx++;
+            hop_x = hop_y = -1;
+            wait_cnt = 0;
             stuck = 0;
+            wp_timer = 0;
         }
-        // 在朝目的地的方向上定落脚点（顺手把挡路的绕开）
-        if (pick_wp){
-            double vx = double(aim_x - bx), vy = double(aim_y - by);
-            double vlen = sqrt(vx * vx + vy * vy);
-            if (vlen > 0.001){ vx /= vlen; vy /= vlen; }
-            const double ANG[13] = {0, 15, -15, 30, -30, 45, -45, 60, -60, 90, -90, 135, -135};
-            int cand_x = -1, cand_y = -1;
-            double best_dis = 0;
-            for (int a = 0; a < 13; a++){
-                double rad = ANG[a] * 3.14159265 / 180.0;
-                double dx = vx * cos(rad) - vy * sin(rad);
-                double dy = vx * sin(rad) + vy * cos(rad);
-                int tx = safe(bx + int(dx * STEP));
-                int ty = safe(by + int(dy * STEP));
-                if (!line_ok(bx, by, tx, ty)) continue;
-                double dis = find_distance(tx, ty, aim_x, aim_y);
-                if (cand_x < 0 || dis < best_dis){
-                    cand_x = tx;
-                    cand_y = ty;
-                    best_dis = dis;
+        if (wp_idx < wp_cnt && wp_timer > 400){
+            wp_idx++;
+            hop_x = hop_y = -1;
+            wait_cnt = 0;
+            stuck = 0;
+            wp_timer = 0;
+        }
+
+        if (wp_idx < wp_cnt){
+            int tg_x = wp_list[wp_idx][0], tg_y = wp_list[wp_idx][1];
+            bool at_hop = (hop_x >= 0 && abs(bx - hop_x) <= 2 && abs(by - hop_y) <= 2);
+            bool hold = false;                    // 队伍没跟上，先站着等
+            bool pick_hop = false;
+            if (hop_x < 0 || at_hop){
+                int behind = 0;                   // 有多少队友还掉在后面
+                for (tagArmy& army : info.armies){
+                    if (&army == leader) continue;
+                    if (army.Sort == AT_PRIEST) continue;
+                    if (find_distance(army.BlockDR, army.BlockUR, bx, by) > GATHER_R) behind++;
                 }
+                if (behind > 0 && wait_cnt < 60){
+                    hold = true;                  // 等队伍跟上（最多等 60 帧，免得被卡住的兵拖死）
+                    wait_cnt++;
+                }else{
+                    wait_cnt = 0;
+                    pick_hop = true;              // 队伍齐了，定下一段落脚点
+                }
+            }else if (stuck > 30){
+                pick_hop = true;                  // 直线撞死了 -> 换个落脚点绕过去
+                stuck = 0;
             }
-            if (cand_x < 0){                      // 附近实在没处绕：先挪一小步离开死角
-                for (int r = 2; r <= 4 && cand_x < 0; r++){
-                    for (int ddx = -r; ddx <= r && cand_x < 0; ddx++){
-                        for (int ddy = -r; ddy <= r; ddy++){
-                            if (abs(ddx) != r && abs(ddy) != r) continue;
-                            int tx = safe(bx + ddx), ty = safe(by + ddy);
-                            if (!walkable(tx, ty)) continue;
-                            cand_x = tx;
-                            cand_y = ty;
-                            break;
+
+            if (pick_hop){
+                double vx = double(tg_x - bx), vy = double(tg_y - by);
+                double vlen = sqrt(vx * vx + vy * vy);
+                if (vlen > 0.001){ vx /= vlen; vy /= vlen; }
+                double home_dis = find_distance(bx, by, center_x, center_y);
+                const double ANG[13] = {0, 15, -15, 30, -30, 45, -45, 60, -60, 90, -90, 135, -135};
+                int out_x = -1, out_y = -1;       // 朝目标走且远离家的落脚点
+                int any_x = -1, any_y = -1;       // 只要求朝目标走的落脚点
+                double best_dis = 0, any_dis = 0;
+                for (int a = 0; a < 13; a++){
+                    double rad = ANG[a] * 3.14159265 / 180.0;
+                    double dx = vx * cos(rad) - vy * sin(rad);
+                    double dy = vx * sin(rad) + vy * cos(rad);
+                    int tx = safe(bx + int(dx * STEP));
+                    int ty = safe(by + int(dy * STEP));
+                    if (!line_ok(bx, by, tx, ty)) continue;
+                    double dis = find_distance(tx, ty, tg_x, tg_y);
+                    if (any_x < 0 || dis < any_dis){
+                        any_x = tx;
+                        any_y = ty;
+                        any_dis = dis;
+                    }
+                    if (find_distance(tx, ty, center_x, center_y) <= home_dis) continue;   // 方向必须远离市镇中心
+                    if (out_x < 0 || dis < best_dis){
+                        out_x = tx;
+                        out_y = ty;
+                        best_dis = dis;
+                    }
+                }
+                if (out_x < 0){ out_x = any_x; out_y = any_y; }        // 往外走不了就先朝目标顶点走
+                if (out_x < 0){                                        // 实在没处绕：挪一小步离开死角
+                    for (int r = 2; r <= 4 && out_x < 0; r++){
+                        for (int ddx = -r; ddx <= r && out_x < 0; ddx++){
+                            for (int ddy = -r; ddy <= r; ddy++){
+                                if (abs(ddx) != r && abs(ddy) != r) continue;
+                                int tx = safe(bx + ddx), ty = safe(by + ddy);
+                                if (!can_pass(tx, ty)) continue;
+                                out_x = tx;
+                                out_y = ty;
+                                break;
+                            }
                         }
                     }
                 }
+                hop_x = out_x;
+                hop_y = out_y;
+                stuck = 0;
             }
-            wp_x = cand_x;
-            wp_y = cand_y;
-            stuck = 0;
-        }
 
-        if (!hold){
-            int go_x = (wp_x >= 0) ? wp_x : aim_x;
-            int go_y = (wp_y >= 0) ? wp_y : aim_y;
-            if (!(abs(bx - go_x) <= 1 && abs(by - go_y) <= 1)){
-                ai.HumanMove(leader->SN, (go_x + 0.5) * 35.5, (go_y + 0.5) * 35.5);
+            if (!hold){
+                int go_x = (hop_x >= 0) ? hop_x : tg_x;
+                int go_y = (hop_y >= 0) ? hop_y : tg_y;
+                if (!(abs(bx - go_x) <= 1 && abs(by - go_y) <= 1)){
+                    ai.HumanMove(leader->SN, (go_x + 0.5) * 35.5, (go_y + 0.5) * 35.5);
+                }
             }
         }
     }
@@ -1684,12 +1902,12 @@ void manage(){
                     hunt_gazelle(5);
                 }
                 if (collect_final){
-                    farm(6+k);
+                    farm(7+k);
                 }else{
-                    collect_fruit(6+k);
+                    collect_fruit(7+k);
                 }
                 cut_tree(5 + k*2/3);
-                dig_gold(2);
+                dig_gold(1);
             }else{
                 // 6人浆果/农场，5人打猎，1人造房子，5人砍树，3人金矿
                 // 打猎五个人：2个金矿，3个农场
@@ -1738,6 +1956,7 @@ void manage(){
         for (tagBuilding& building : info.buildings){
             if (building.Type == BUILDING_RANGE && (building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_FOOD && info.Wood >= BUILDING_RANGE_UPGRADE_COMPOSITE_BOW_WOOD){
                 ai.BuildingAction(building.SN, BUILDING_RANGE_UPGRADE_COMPOSITE_BOW);
+                break;
             }
         }
         if (composite_bowman_count_ >= 2){
@@ -1745,14 +1964,17 @@ void manage(){
                 if (building.Type == BUILDING_ARMYCAMP){
                     if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_ARMYCAMP_UPGRADE_BROADSWORD_FOOD && info.Gold >= BUILDING_ARMYCAMP_UPGRADE_BROADSWORD_GOLD){
                         ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_UPGRADE_BROADSWORD);
+                        break;
                     }
                     if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_ARMYCAMP_RESEARCH_LOGISTICS_FOOD && info.Gold >= BUILDING_ARMYCAMP_RESEARCH_LOGISTICS_GOLD){
                         ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_RESEARCH_LOGISTICS);
+                        break;
                     }
                 }
                 if (building.Type == BUILDING_MARKET){
                     if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_MARKET_WHEEL_UPGRADE_FOOD && info.Wood >= BUILDING_MARKET_WHEEL_UPGRADE_WOOD){
                         ai.BuildingAction(building.SN, BUILDING_MARKET_WHEEL_UPGRADE);
+                        break;
                     }
                 }
             }
@@ -1806,12 +2028,12 @@ void manage(){
                 hunt_gazelle(5);
             }
             if (collect_final){
-                farm(6+k);
+                farm(7+k);
             }else{
-                collect_fruit(6+k);
+                collect_fruit(7+k);
             }
             cut_tree(5 + k*2/3);
-            dig_gold(2);
+            dig_gold(1);
         }
         // 造人计划：农民数量在20以内
         if ((farmer_num < 20) && info.Human_MaxNum > int(info.Human_Num) && info.Meat >= BUILDING_CENTER_CREATEFARMER_FOOD){
