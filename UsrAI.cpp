@@ -1456,6 +1456,89 @@ void priest_guard(){
     }
     if (heal_target != -1) ai.HumanAction(priest->SN, heal_target);
 }
+// ===== 探路 =====
+// 探路锁定的本轮最终目标：第一次探到的敌情就定下来，之后不因视野刷新而改向。
+static int scout_dd_x = -1, scout_dd_y = -1;
+// 地图中心这一站是否已经走完；走完就直奔敌方角落。
+static bool scout_center_done = false;
+
+int find_enemy_ = 0;
+// 对传入的 army 执行探路：先压向地图中心，再摸到敌方角落，一旦探到敌情就压向锁定的目标。
+// 原地不动超过 STAY_LIMIT 帧就重发一次移动命令，避免被卡住后停在原地。
+void find_enemy(tagArmy army){
+    // 1) 首次探到敌情就锁定最终目标（优先建筑，其次部队）
+    if (scout_dd_x < 0){
+        double best = -1;
+        for (const tagBuilding& b : info.enemy_buildings){
+            double d = find_distance(army.BlockDR, army.BlockUR, b.BlockDR, b.BlockUR);
+            if (best < 0 || d < best){ best = d; scout_dd_x = b.BlockDR; scout_dd_y = b.BlockUR; }
+        }
+        if (scout_dd_x < 0){
+            for (const tagArmy& e : info.enemy_armies){
+                double d = find_distance(army.BlockDR, army.BlockUR, e.BlockDR, e.BlockUR);
+                if (best < 0 || d < best){ best = d; scout_dd_x = e.BlockDR; scout_dd_y = e.BlockUR; }
+            }
+        }
+        if (scout_dd_x >= 0){
+            ai.DebugText("锁定最终目标 dd: " + QString::number(scout_dd_x) + "," + QString::number(scout_dd_y));
+            find_enemy_ = 1;
+        }
+    }
+
+    // 2) 探路走向：先地图中心，再敌方角落
+    const int center_goal_x = safe(MAP_L - 1 - center_x);
+    const int center_goal_y = safe(MAP_U - 1 - center_y);
+    const int edge_goal_x = (center_x < 50) ? (MAP_L - 1) : 0;
+    const int edge_goal_y = (center_y < 50) ? (MAP_U - 1) : 0;
+
+    static int tgt_x = -1, tgt_y = -1;
+    static int stay_cnt = 0;
+    static int last_bx = -1, last_by = -1;
+    const int STAY_LIMIT = 40;
+
+    int bx = army.BlockDR;
+    int by = army.BlockUR;
+    if (bx == last_bx && by == last_by){
+        stay_cnt++;
+    }else{
+        stay_cnt = 0;
+        last_bx = bx;
+        last_by = by;
+    }
+
+    // 还没探到敌人，走到地图中心就算完成这一站
+    if (scout_dd_x < 0 && !scout_center_done &&
+        find_distance(bx, by, center_goal_x, center_goal_y) <= 4.0){
+        scout_center_done = true;
+        tgt_x = -1;
+        tgt_y = -1;
+        stay_cnt = STAY_LIMIT;
+    }
+
+    if (scout_dd_x >= 0){
+        // 已经探到敌情：压向锁定的目标
+        if (tgt_x != scout_dd_x || tgt_y != scout_dd_y){
+            tgt_x = scout_dd_x;
+            tgt_y = scout_dd_y;
+            stay_cnt = 0;
+            ai.DebugText("队长压向最终目标: " + QString::number(scout_dd_x) + "," + QString::number(scout_dd_y));
+            ai.HumanMove(army.SN, (scout_dd_x + 0.5) * 35.5, (scout_dd_y + 0.5) * 35.5);
+        }else if (stay_cnt >= STAY_LIMIT){
+            stay_cnt = 0;
+            ai.HumanMove(army.SN, (scout_dd_x + 0.5) * 35.5, (scout_dd_y + 0.5) * 35.5);
+        }
+    }
+    else if (tgt_x < 0 || stay_cnt >= STAY_LIMIT){
+        // 还没探到敌情：走地图中心，走完再摸敌方角落
+        tgt_x = scout_center_done ? edge_goal_x : center_goal_x;
+        tgt_y = scout_center_done ? edge_goal_y : center_goal_y;
+        stay_cnt = 0;
+        ai.DebugText("队长直达探路边缘: " + QString::number(tgt_x) + "," + QString::number(tgt_y));
+        ai.HumanMove(army.SN, (tgt_x + 0.5) * 35.5,
+                     (tgt_y + 0.5) * 35.5);
+    }
+}
+
 // 防御函数
 void defend(){
     defend_frame_no = info.GameFrame;   // 告诉 priest_guard：本帧是防守，投石车优先转化
@@ -1535,7 +1618,9 @@ void defend(){
             if (army.Sort == AT_PRIEST){
                 priest_x = army.BlockDR;
                 priest_y = army.BlockUR;
-                break;
+            }
+            if (army.Sort == AT_BOWMAN){
+                find_enemy(army);
             }
         }
         if (priest_x >= 0 && priest_y >= 0){
@@ -2139,87 +2224,6 @@ void detect_wave(){
     }
 }
 
-// ===== 探路 =====
-// 探路锁定的本轮最终目标：第一次探到的敌情就定下来，之后不因视野刷新而改向。
-static int scout_dd_x = -1, scout_dd_y = -1;
-// 地图中心这一站是否已经走完；走完就直奔敌方角落。
-static bool scout_center_done = false;
-
-// 对传入的 army 执行探路：先压向地图中心，再摸到敌方角落，一旦探到敌情就压向锁定的目标。
-// 原地不动超过 STAY_LIMIT 帧就重发一次移动命令，避免被卡住后停在原地。
-void find_enemy(tagArmy army){
-    // 1) 首次探到敌情就锁定最终目标（优先建筑，其次部队）
-    if (scout_dd_x < 0){
-        double best = -1;
-        for (const tagBuilding& b : info.enemy_buildings){
-            double d = find_distance(army.BlockDR, army.BlockUR, b.BlockDR, b.BlockUR);
-            if (best < 0 || d < best){ best = d; scout_dd_x = b.BlockDR; scout_dd_y = b.BlockUR; }
-        }
-        if (scout_dd_x < 0){
-            for (const tagArmy& e : info.enemy_armies){
-                double d = find_distance(army.BlockDR, army.BlockUR, e.BlockDR, e.BlockUR);
-                if (best < 0 || d < best){ best = d; scout_dd_x = e.BlockDR; scout_dd_y = e.BlockUR; }
-            }
-        }
-        if (scout_dd_x >= 0){
-            ai.DebugText("锁定最终目标 dd: " + QString::number(scout_dd_x) + "," + QString::number(scout_dd_y));
-        }
-    }
-
-    // 2) 探路走向：先地图中心，再敌方角落
-    const int center_goal_x = safe(MAP_L - 1 - center_x);
-    const int center_goal_y = safe(MAP_U - 1 - center_y);
-    const int edge_goal_x = (center_x < 50) ? (MAP_L - 1) : 0;
-    const int edge_goal_y = (center_y < 50) ? (MAP_U - 1) : 0;
-
-    static int tgt_x = -1, tgt_y = -1;
-    static int stay_cnt = 0;
-    static int last_bx = -1, last_by = -1;
-    const int STAY_LIMIT = 40;
-
-    int bx = army.BlockDR;
-    int by = army.BlockUR;
-    if (bx == last_bx && by == last_by){
-        stay_cnt++;
-    }else{
-        stay_cnt = 0;
-        last_bx = bx;
-        last_by = by;
-    }
-
-    // 还没探到敌人，走到地图中心就算完成这一站
-    if (scout_dd_x < 0 && !scout_center_done &&
-        find_distance(bx, by, center_goal_x, center_goal_y) <= 4.0){
-        scout_center_done = true;
-        tgt_x = -1;
-        tgt_y = -1;
-        stay_cnt = STAY_LIMIT;
-    }
-
-    if (scout_dd_x >= 0){
-        // 已经探到敌情：压向锁定的目标
-        if (tgt_x != scout_dd_x || tgt_y != scout_dd_y){
-            tgt_x = scout_dd_x;
-            tgt_y = scout_dd_y;
-            stay_cnt = 0;
-            ai.DebugText("队长压向最终目标: " + QString::number(scout_dd_x) + "," + QString::number(scout_dd_y));
-            ai.HumanMove(army.SN, (scout_dd_x + 0.5) * 35.5, (scout_dd_y + 0.5) * 35.5);
-        }else if (stay_cnt >= STAY_LIMIT){
-            stay_cnt = 0;
-            ai.HumanMove(army.SN, (scout_dd_x + 0.5) * 35.5, (scout_dd_y + 0.5) * 35.5);
-        }
-    }
-    else if (tgt_x < 0 || stay_cnt >= STAY_LIMIT){
-        // 还没探到敌情：走地图中心，走完再摸敌方角落
-        tgt_x = scout_center_done ? edge_goal_x : center_goal_x;
-        tgt_y = scout_center_done ? edge_goal_y : center_goal_y;
-        stay_cnt = 0;
-        ai.DebugText("队长直达探路边缘: " + QString::number(tgt_x) + "," + QString::number(tgt_y));
-        ai.HumanMove(army.SN, (tgt_x + 0.5) * 35.5,
-                     (tgt_y + 0.5) * 35.5);
-    }
-}
-
 void attack(){
     tagArmy* priest = nullptr;
     for (tagArmy& army : info.armies){
@@ -2593,6 +2597,23 @@ void manage(){
                 ai.BuildingAction(building.SN, BUILDING_MARKET_WOOD_UPGRADE);
             }
         }
+        int bowman_count_ = 0;
+        for (tagArmy& army : info.armies){
+            if(army.Sort == AT_BOWMAN){
+                bowman_count_++;
+                break;
+            }
+        }
+        if (!bowman_count_ && !find_enemy_){
+            for (tagBuilding& building : info.buildings){
+                if (building.Type == BUILDING_RANGE){
+                    if (building.ProjectPercent <= 0 || building.ProjectPercent >= 100){
+                        ai.BuildingAction(building.SN, BUILDING_RANGE_CREATE_BOWMAN);
+                        break;
+                    }
+                }
+            }
+        }// 造弓箭手探路
         // 时代升级--进入下一个阶段
         if (info.civilizationStage == CIVILIZATION_BRONZEAGE){
             now_stage = STAGE_SECOND;
