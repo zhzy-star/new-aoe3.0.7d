@@ -41,13 +41,14 @@ stage now_stage = STAGE_FIRST;
 // 进攻状态：先记录敌情，再在"敌方营地向市镇中心退 RALLY_BACKOFF 格"的线上集结，
 // 人齐了才统一进攻；没集结好就挨打就先后撤把兵骗出来，再一起打。
 static const int ASSAULT_MIN_ARMY = 16;
-static const int RALLY_BACKOFF = 30;      // 集结点：敌营往我方市镇中心方向退这么多格
+static const int RALLY_BACKOFF = 28;      // 集结点：敌营往我方市镇中心方向退这么多格
 static const int RETREAT_STEP = 6;       // 没集结好又挨打时，一次往后撤多少格
-static const int RALLY_ADVANCE_STEP = 1;  // 清掉一波兵线后，集结点往敌营方向挪几格
+static const int RALLY_ADVANCE_STEP = 3;  // 清掉一波兵线后，集结点往敌营方向挪几格
+static const int RALLY_SEARCH_R = 4;      // 集结点前移的搜索半径上限（格）：2..4 一圈圈往外找
 static const int RALLY_STOP_DIST = 6;     // 集结点最多压到离敌营这么近，再近就直接打营
-static const int LINE_CLEAR_MS = 3000;    // 连续这么久不接敌，才算这条兵线清空了
-static const int RALLY_ADVANCE_MS = 1000; // 清空之后，每这么久把集结点往前挪一步
-static const int RALLY_WAIT_MS = 5000;   // 集结最多等这么久，再等不出来就按现状推进（防卡死）
+static const int LINE_CLEAR_MS = 600;    // 连续这么久不接敌，才算这条兵线清空了
+static const int RALLY_ADVANCE_MS = 400; // 清空之后，每这么久把集结点往前挪一步
+static const int RALLY_WAIT_MS = 3000;   // 集结最多等这么久，再等不出来就按现状推进（防卡死）
 static const double BAIT_SIGHT_R = 22.0;  // 队长这个范围内看到敌兵 = "来兵了"，立刻后撤
 static const double PROBE_ARRIVE_R = 4.0; // 探针走到离目标这么近，就算"摸到武器场了"
 static bool probe_line_clear = false;     // 探针一路摸到武器场、全程没遇到兵线 -> 兵线清空
@@ -78,10 +79,43 @@ static AttackPhase attack_phase = AP_SEEK;
 static bool retreat_latched = false;            // 这一波敌情是否已经后撤过（防止反复进后撤）
 static int retreat_x = -1, retreat_y = -1;      // 开环后撤的落点
 
+// ===== 勾引（bait-and-retreat）=====
+// 前进/接敌之后，一旦"看到兵线 + 有参战兵受伤"，全队集结后撤 LURE_RETREAT_STEP 格，再继续进攻。
+static const int LURE_RETREAT_STEP   = 3;       // 勾引后撤：全队往后撤几格
+static const int LURE_COOLDOWN_MS    = 400;    // 两次勾引之间至少隔这么久
+static const int LURE_HURT_WINDOW_MS = 200;    // 这么久内有人掉过血才算"受伤"
+static int    lure_frame          = -100000;    // 上一次勾引的帧
+static int    last_hurt_frame     = -100000;    // 最近一次有参战兵掉血的帧
+static const int PRIEST_GUARD_HURT_MS = 2000;   // 祭司挨打后这么久内，全队优先秒那个打他的人
+static int    priest_hurt_frame   = -100000;    // 祭司最近一次掉血的帧
+static const int RETREAT_MAX_MS   = 500;        // 后撤最多持续这么久，到点强制转进攻（防卡死）
+static int    retreat_begin_frame = -1;         // 本次后撤从哪一帧开始
+static double retreat_arrive_r    = -1.0;       // 后撤"到位"半径（<0 = 用 COHESION_R）
+static unordered_map<int, int> blood_watch;     // SN -> 上一帧血量
+
+// 每帧记一次血量，谁掉血就记下帧号：
+//   参战兵（不含祭司/投石车）受伤 -> 勾引用；祭司受伤 -> 保卫祭司用。
+static void update_blood_watch(){
+    for (const tagArmy& army : info.armies){
+        if (army.Blood <= 0) continue;
+        auto it = blood_watch.find(army.SN);
+        const bool dropped = (it != blood_watch.end() && army.Blood < it->second);
+        if (army.Sort == AT_PRIEST){
+            if (dropped) priest_hurt_frame = info.GameFrame;    // 祭司挨打了 -> 保卫祭司
+        }else if (army.Sort != AT_STONE_THROWER){
+            if (dropped) last_hurt_frame = info.GameFrame;      // 其它参战兵受伤 -> 勾引
+        }
+        blood_watch[army.SN] = army.Blood;
+    }
+}
+static bool someone_hurt_recently(){
+    return (info.GameFrame - last_hurt_frame) * TimePerFrame <= LURE_HURT_WINDOW_MS;
+}
+
 // 开环移动原语、投石车后压：实现在后面，这里先声明（要求 1 和 4 是独立可复用函数）
 static void open_loop_move_to(tagArmy& army, int tx, int ty, bool retry_on_stuck);
 static void siege_keep_rear(const tagArmy* leader, int anchor_x, int anchor_y);
-static bool army_in_position(int x, int y, bool require_idle);
+static bool army_in_position(int x, int y, bool require_idle, double radius = -1.0);
 static int  nearest_visible_enemy(const tagArmy* leader, int& ex, int& ey);
 
 // 拉扯突击者：一次只保留一个，回到初始位置后才恢复为普通战斗单位。
@@ -980,7 +1014,7 @@ static double enemy_range_blocks(int sort){
 
 static bool can_pass(int x, int y){
     int t = (*info.theMap)[x][y].type;
-    if (t == MAPPATTERN_OCEAN) return false;            // 海/河：不能走
+    if (t == MAPPATTERN_OCEAN || t == MAPPATTERN_SHOAL) return false;            // 海/河：不能走
     if (my_map[x][y] >= 100 && my_map[x][y] < 300) return false;   // 建筑/资源占格
     return true;
 }
@@ -1604,9 +1638,10 @@ static bool choose_rally_point(){
 
     int nx = safe(enemy_x + int(dx / len * RALLY_BACKOFF + (dx >= 0 ? 0.5 : -0.5)));
     int ny = safe(enemy_y + int(dy / len * RALLY_BACKOFF + (dy >= 0 ? 0.5 : -0.5)));
-    // 集结点是全军要站的地方：按地图形势挑，水里/资源上/贴着建筑都不行
+    // 集结点是全军要站的地方：只要求"这格本身能站"（2×2，不是水/建筑/资源），
+    // 不再查 5×5——5×5 的宽松度留给后面给每个兵分落点（positions_around）用。
     int rx, ry;
-    if (!find_standable(nx, ny, rx, ry, 2, 6)) return false;   // 找不到落脚点就先不算，下次再试
+    if (!find_standable(nx, ny, rx, ry, 0, 6)) return false;   // 找不到落脚点就先不算，下次再试
     rally_x = rx;
     rally_y = ry;
     attack_log(LOG_RALLY, "集结点确定: " + QString::number(rally_x) + "," + QString::number(rally_y) +
@@ -1624,24 +1659,25 @@ static void advance_rally_point(){
         attack_log(LOG_RALLY, "集结点已压到敌营脚下，不再前移");
         return;
     }
-    // 每次只挪一格（RALLY_ADVANCE_STEP=1）：在周边找"更靠近敌营、又能站人"的那一格。
-    // 正前方被水/建筑挡住就斜着绕一格，比硬按方向平移稳。
-    int best_x = rally_x, best_y = rally_y;
-    double best_d = cur_d;
-    for (int dx = -RALLY_ADVANCE_STEP; dx <= RALLY_ADVANCE_STEP; dx++){
-        for (int dy = -RALLY_ADVANCE_STEP; dy <= RALLY_ADVANCE_STEP; dy++){
-            if (dx == 0 && dy == 0) continue;
-            const int tx = safe(rally_x + dx), ty = safe(rally_y + dy);
-            if (!army_can_stand(tx, ty, 2)) continue;
-            const double d = find_distance(tx, ty, rally_target_x, rally_target_y);
-            if (d < best_d - 0.1){
-                best_d = d;
-                best_x = tx;
-                best_y = ty;
+    // 在周边找"更靠近敌营、又能站人"的那一格。
+    // 半径从 RALLY_ADVANCE_STEP 一圈圈往外扩到 RALLY_SEARCH_R，每圈取"离目标最近"的那格；
+    // 落点只查 2×2（can_pass：不是水/建筑/资源），不查 5×5；某个半径先找到就停（尽量小步）。
+    int best_x = -1, best_y = -1;
+    for (int r = RALLY_ADVANCE_STEP; r <= RALLY_SEARCH_R && best_x < 0; r++){
+        double ring_best = cur_d;
+        int rx = -1, ry = -1;
+        for (int dx = -r; dx <= r; dx++){
+            for (int dy = -r; dy <= r; dy++){
+                if (abs(dx) != r && abs(dy) != r) continue;      // 只取这一圈
+                const int tx = safe(rally_x + dx), ty = safe(rally_y + dy);
+                if (!can_pass(tx, ty)) continue;                 // 2×2：这格本身能站就行
+                const double d = find_distance(tx, ty, rally_target_x, rally_target_y);
+                if (d < ring_best - 0.1){ ring_best = d; rx = tx; ry = ty; }
             }
         }
+        if (rx >= 0){ best_x = rx; best_y = ry; }
     }
-    if (best_x == rally_x && best_y == rally_y){
+    if (best_x < 0){
         attack_log(LOG_RALLY, "集结点正前方走不通，暂时停在这条线");
         return;
     }
@@ -1703,14 +1739,15 @@ static void scan_stuck_armies(){
 
 // 到位判定：参战兵（不含祭司/投石车）里，至少 GATHER_RATIO 的比例聚在 (x,y) 半径 COHESION_R 内。
 // require_idle=true 时还要求这些兵已经站定（HUMAN_STATE_IDLE），用于"开环走完等 idle"。
-static bool army_in_position(int x, int y, bool require_idle){
+static bool army_in_position(int x, int y, bool require_idle, double radius){
     if (x < 0 || y < 0) return true;                 // 没有目标就算到位
+    if (radius < 0) radius = COHESION_R;             // 默认用队形半径
     int total = 0, ready = 0;
     for (const tagArmy& army : info.armies){
         if (army.Blood <= 0 || army.Sort == AT_PRIEST) continue;
         if (army.Sort == AT_STONE_THROWER) continue; // 投石车不算在集结/队形里
         total++;
-        if (find_distance(army.BlockDR, army.BlockUR, x, y) > COHESION_R) continue;
+        if (find_distance(army.BlockDR, army.BlockUR, x, y) > radius) continue;
         if (require_idle && army.NowState != HUMAN_STATE_IDLE) continue;
         ready++;
     }
@@ -2047,9 +2084,14 @@ static bool gather_open_loop(){
     for (tagArmy& army : info.armies){
         if (army.Blood <= 0) continue;
         if (army.Sort == AT_PRIEST){
-            // 祭司先过一遍危险规避；安全了才朝集结点下命令。
+            // 祭司先过一遍危险规避；安全了就单独"归队"：空闲且离集结点 > 2.5 格才补一条命令。
+            // （祭司只有一个人，不怕刷指令；这条专门修掉"开环目标不变就不重发、被挪开就回不来"。）
             if (!priest_survive_step(&army)){
-                open_loop_move_to(army, rally_x, rally_y, false);
+                if (army.NowState == HUMAN_STATE_IDLE &&
+                    find_distance(army.BlockDR, army.BlockUR, rally_x, rally_y) > 2.5){
+                    ai.HumanMove(army.SN, (rally_x + 0.5) * BLOCKSIDELENGTH,
+                                 (rally_y + 0.5) * BLOCKSIDELENGTH);
+                }
             }
             continue;
         }
@@ -2596,7 +2638,7 @@ void priest_guard(){
 // 往回撤到集结点（集结点不够远就朝远离敌人的方向退远一点），而且不看它当前状态——
 // 转化中、治疗中、走路中照样打断。
 static const double PRIEST_FLEE_R = 8.0;         // 敌人进到祭司这个范围就算危险
-static const int PRIEST_FLEE_HOLD_MS = 2500;     // 撤开后再消停这么久，免得马上又凑回队长身边
+static const int PRIEST_FLEE_HOLD_MS = 1000;     // 撤开后再消停这么久，免得马上又凑回队长身边
 static const int PRIEST_FLEE_REDO_FRAMES = 8;    // 危险中最多这么久重下一次后撤命令
 static bool priest_fleeing = false;              // 本帧祭司是不是在撤（撤的时候不许转化/治疗）
 static int  priest_last_blood = -1;              // 上一帧血量，用来判"正在挨打"
@@ -2612,6 +2654,24 @@ static bool nearest_enemy_xy(int from_x, int from_y, int& ex, int& ey, double& e
         if (d < ed){ ed = d; ex = enemy.BlockDR; ey = enemy.BlockUR; }
     }
     return (ex >= 0);
+}
+
+// 保卫祭司用：找"正在打祭司的那个人"。优先 WorkObjectSN == 祭司 的敌人，其次取离祭司最近的可见敌人。
+static int priest_attacker(const tagArmy* priest){
+    if (priest == nullptr || priest->Blood <= 0) return -1;
+    int best_sn = -1;
+    double best = 1e18;
+    bool best_targeting = false;
+    for (const tagArmy& e : info.enemy_armies){
+        if (e.Blood <= 0) continue;
+        const bool targeting = (e.WorkObjectSN == priest->SN);
+        const double d = find_distance(priest->BlockDR, priest->BlockUR, e.BlockDR, e.BlockUR);
+        if (best_sn < 0 || (targeting && !best_targeting) ||
+            (targeting == best_targeting && d < best)){
+            best_sn = e.SN; best = d; best_targeting = targeting;
+        }
+    }
+    return best_sn;
 }
 
 // 祭司是不是处在危险里：有敌人正瞄着他、敌人贴得太近，或者血量在掉。
@@ -3254,8 +3314,8 @@ static const double DIR8[8][2] = {
 };
 // 计算第 idx 个巡逻点（以中心为圆心，半径 R）
 void get_explore_point(int idx, double& px, double& py){
-    px = safe(center_x + DIR8[idx][0] * EXPLORE_RADIUS);
-    py = safe(center_y + DIR8[idx][1] * EXPLORE_RADIUS);
+    px = safe(int(center_x + DIR8[idx][0] * EXPLORE_RADIUS));
+    py = safe(int(center_y + DIR8[idx][1] * EXPLORE_RADIUS));
 }
 // ===== 开局探路：先绕市镇中心半径 EXPLORE_RADIUS 的 4 个点走一趟，再去遍历资源 =====
 static bool explore_corner_done = false;   // 4 个点是否已经走完（走完就一直走下面的资源遍历）
@@ -3815,7 +3875,7 @@ void attack(){
     }
 
     bool rally_waiting = false;
-    if (/*stock_advance && */(int)info.armies.size() >= ASSAULT_MIN_ARMY &&
+    if (stock_advance && (int)info.armies.size() >= ASSAULT_MIN_ARMY &&
         last_enemy_contact_x >= 0){
         rally_waiting = !gather_open_loop() && !assault_started;
     }
@@ -3910,6 +3970,42 @@ void attack(){
         rally_begin_frame = -1;      // 不在集结就清掉计时
     }
 
+    // ===== 进攻状态机（要求 2/3：后撤、集结区前进都开环）=====
+    // 状态判定 + 集结区前进放在 run_skirmisher 之前：探针在外面（run_skirmisher 返回 true）时，
+    // 集结点也要照常一格一格前移，不能被那句提前 return 吞掉。
+    if (!assault_started){
+        attack_phase = AP_GATHER;
+    }else if (attack_phase == AP_GATHER || attack_phase == AP_SEEK){
+        attack_phase = AP_ADVANCE;                  // 刚集结完 -> 进入开环推进
+    }
+    if (!enemy_incoming) retreat_latched = false;   // 敌情消失，这一波后撤解除
+    if (attack_phase == AP_FIGHT && !in_battle && !enemy_incoming){
+        attack_phase = AP_ADVANCE;                  // 打完/敌人走了 -> 继续推进
+    }
+
+    // ② 集结区前进（开环）：挪一格集结点 -> 全队各走自己的落点。
+    // 这里不 return：后面的 run_skirmisher 还要照常驱动探针，别把它一起吞掉。
+    if (assault_started && attack_phase == AP_ADVANCE &&
+        !enemy_line_alive && !enemy_incoming && gathered &&
+        leader != nullptr && rally_x >= 0 &&
+        army_in_position(rally_x, rally_y, true)){
+        if (rally_advance_frame < 0){
+            rally_advance_frame = info.GameFrame;                   // 先等一个间隔，确认真的清空了
+        }else if ((info.GameFrame - rally_advance_frame) * TimePerFrame >= RALLY_ADVANCE_MS){
+            rally_advance_frame = info.GameFrame;
+            advance_rally_point();                                  // 集结点往敌营方向挪一格（带地形筛选）
+            for (tagArmy& army : info.armies){
+                if (army.Sort == AT_PRIEST) continue;
+                if (army.Sort == AT_STONE_THROWER) continue;
+                const Point g = unit_goal(army.SN, rally_x, rally_y);
+                open_loop_move_to(army, g.x, g.y, false);           // 各走各的落点
+            }
+            siege_keep_rear(leader, rally_x, rally_y);
+            attack_log(LOG_RALLY, "集结区前进(开环): 集结点 " + QString::number(rally_x) + "," +
+                       QString::number(rally_y));
+        }
+    }
+
     if (rally_waiting) return;
     if (assault_started && run_skirmisher(leader)) return;
 
@@ -3938,17 +4034,7 @@ void attack(){
             : QString("骗兵结束，恢复推进/开打"));
     }
 
-    // ===== 进攻状态机（要求 2/3：后撤、集结区前进都开环，只发一条命令）=====
-    if (!assault_started){
-        attack_phase = AP_GATHER;
-    }else if (attack_phase == AP_GATHER || attack_phase == AP_SEEK){
-        attack_phase = AP_ADVANCE;                  // 刚集结完 -> 进入开环推进
-    }
-    if (!enemy_incoming) retreat_latched = false;   // 敌情消失，这一波后撤解除
-    if (attack_phase == AP_FIGHT && !in_battle && !enemy_incoming){
-        attack_phase = AP_ADVANCE;                  // 打完/敌人走了 -> 继续推进
-    }
-
+    // 状态判定 + 集结区前进已上移到 run_skirmisher 之前（见上）。
     // ① 后撤（开环）：进入时全队各发一条后退命令，之后只等到位；到位且 idle 就直接进攻。
     const bool enter_retreat = bait_retreat && !retreat_latched &&
         (attack_phase == AP_ADVANCE || attack_phase == AP_GATHER || attack_phase == AP_SEEK);
@@ -3963,15 +4049,57 @@ void attack(){
                 open_loop_move_to(army, g.x, g.y, false);               // 各退各的落点
             }
             siege_keep_rear(leader, retreat_x, retreat_y);
+            retreat_arrive_r = -1.0;                                    // 骗兵后撤：到位半径用 COHESION_R
+            retreat_begin_frame = info.GameFrame;
             attack_phase = AP_RETREAT;
             retreat_latched = true;
             attack_log_now("后撤(开环): 退往 " + QString::number(retreat_x) + "," +
                            QString::number(retreat_y));
         }
     }
+
+    // ①-2 勾引：前进/接敌之后，看到兵线且有人受伤 -> 全队集结后撤 LURE_RETREAT_STEP 格，再继续进攻。
+    const bool lure_ready = (info.GameFrame - lure_frame) * TimePerFrame >= LURE_COOLDOWN_MS;
+    const bool enter_lure = !enter_retreat && assault_started && enemy_line_alive &&
+        (attack_phase == AP_ADVANCE || attack_phase == AP_FIGHT) &&
+        lure_ready && someone_hurt_recently();
+    if (enter_lure){
+        const int ax = (leader != nullptr) ? leader->BlockDR : center_x;
+        const int ay = (leader != nullptr) ? leader->BlockUR : center_y;
+        int ex = -1, ey = -1;
+        nearest_visible_enemy(leader, ex, ey);
+        double bx, by;
+        if (ex >= 0){ bx = double(ax - ex); by = double(ay - ey); }     // 背离敌人 = 往队伍后方退
+        else        { bx = double(center_x - ax); by = double(center_y - ay); }
+        double len = sqrt(bx * bx + by * by);
+        if (len < 0.001){ bx = 1.0; by = 0.0; len = 1.0; }
+        const int rx = safe(ax + int(bx / len * LURE_RETREAT_STEP + (bx >= 0 ? 0.5 : -0.5)));
+        const int ry = safe(ay + int(by / len * LURE_RETREAT_STEP + (by >= 0 ? 0.5 : -0.5)));
+        int sx = rx, sy = ry;
+        if (!find_standable(rx, ry, sx, sy, 0, 6)){ sx = rx; sy = ry; }
+        retreat_x = sx; retreat_y = sy;
+        for (tagArmy& army : info.armies){
+            if (army.Sort == AT_PRIEST) continue;
+            if (army.Sort == AT_STONE_THROWER) continue;
+            const Point g = unit_goal(army.SN, retreat_x, retreat_y);
+            open_loop_move_to(army, g.x, g.y, false);                   // 各退各的落点
+        }
+        siege_keep_rear(leader, retreat_x, retreat_y);
+        retreat_arrive_r = double(LURE_RETREAT_STEP);                   // 这次只退 3 格：到位半径要收紧
+        retreat_begin_frame = info.GameFrame;
+        attack_phase = AP_RETREAT;
+        lure_frame = info.GameFrame;
+        attack_log_now("勾引：兵线在 + 有兵受伤，全队集结后撤 " + QString::number(LURE_RETREAT_STEP) +
+                       " 格再打 -> " + QString::number(retreat_x) + "," + QString::number(retreat_y));
+    }
+
     if (attack_phase == AP_RETREAT){
         siege_keep_rear(leader, retreat_x, retreat_y);
-        if (army_in_position(retreat_x, retreat_y, true)){
+        // 一回到 idle（且大致退到位）就转进攻；最多退 RETREAT_MAX_MS，到点不管到没到位都强制转，
+        // 否则战斗中兵一直打架（不是 idle）会永远出不去，卡在后撤里不打也不走。
+        const int max_frames = RETREAT_MAX_MS / (TimePerFrame > 0 ? TimePerFrame : 1);
+        const bool timeout = (info.GameFrame - retreat_begin_frame) >= max_frames;
+        if (timeout || army_in_position(retreat_x, retreat_y, true, retreat_arrive_r)){
             int ex = -1, ey = -1;
             const int near_sn = nearest_visible_enemy(leader, ex, ey);
             if (near_sn >= 0){
@@ -3990,31 +4118,7 @@ void attack(){
         }
     }
 
-    // ② 集结区前进（开环）：挪一格集结点 -> 全队各发一条命令 -> 等到位再挪。
-    if (assault_started && attack_phase == AP_ADVANCE &&
-        !enemy_line_alive && !enemy_incoming && gathered &&
-        leader != nullptr && rally_x >= 0){
-        if (!army_in_position(rally_x, rally_y, true)){
-            siege_keep_rear(leader, rally_x, rally_y);
-            return;                                                 // 正在往前压：等开环命令到位
-        }
-        if (rally_advance_frame < 0){
-            rally_advance_frame = info.GameFrame;                   // 先等一个间隔，确认真的清空了
-        }else if ((info.GameFrame - rally_advance_frame) * TimePerFrame >= RALLY_ADVANCE_MS){
-            rally_advance_frame = info.GameFrame;
-            advance_rally_point();                                  // 集结点往敌营方向挪一格（带地形筛选）
-            for (tagArmy& army : info.armies){
-                if (army.Sort == AT_PRIEST) continue;
-                if (army.Sort == AT_STONE_THROWER) continue;
-                const Point g = unit_goal(army.SN, rally_x, rally_y);
-                open_loop_move_to(army, g.x, g.y, false);           // 各走各的落点，不再挤一格
-            }
-            siege_keep_rear(leader, rally_x, rally_y);
-            attack_log(LOG_RALLY, "集结区前进(开环): 集结点 " + QString::number(rally_x) + "," +
-                       QString::number(rally_y));
-            return;
-        }
-    }
+    // ② 集结区前进已上移到 run_skirmisher 之前（探针在外面时集结点也要照常前移）。
 
     if (can_fight){
         static int focus_sn = -1;
@@ -4209,6 +4313,25 @@ void attack(){
     if (!priest_fleeing) priest_priority_convert(priest);
     maintain_priest_guard(priest, leader);
 
+    // ===== 保卫祭司：祭司挨打了 -> 全队先把这个打他的人秒了（放最后，覆盖其它集火）=====
+    if (assault_started && priest != nullptr && priest->Blood > 0 &&
+        (info.GameFrame - priest_hurt_frame) * TimePerFrame <= PRIEST_GUARD_HURT_MS){
+        const int avenger_sn = priest_attacker(priest);
+        if (avenger_sn >= 0){
+            static int logged_avenger = -1;
+            if (logged_avenger != avenger_sn){
+                logged_avenger = avenger_sn;
+                attack_log_now("保卫祭司：祭司挨打，全队优先秒 SN=" + QString::number(avenger_sn));
+            }
+            for (tagArmy& army : info.armies){
+                if (army.Blood <= 0) continue;
+                if (army.Sort == AT_PRIEST) continue;
+                ai.HumanAction(army.SN, avenger_sn);
+            }
+            return;     // 这一帧就干这件事（护卫祭司优先级最高）
+        }
+    }
+
     // 后撤已由上面的进攻状态机（开环）统一处理；
     // 这里只保留"敌人磨磨蹭蹭不肯进来就把探针重新放出去撩一下"的逻辑（大部队仍守集结线）。
     if (bait_retreat && skirmisher_done){
@@ -4220,8 +4343,18 @@ void attack(){
 
     if (can_fight) pinpoint_enemy_siege(leader);
 
-    // 打起来了也别让掉队的站着不动：把没跟上队形的人往锚点收（不打断正在动手的）
-    if (!gathered) hold_formation(form_x, form_y, false);
+    // 打起来了也别让掉队的站着不动：把没跟上队形的人往锚点收（不打断正在动手的）。
+    // 不再依赖 gathered——队形就算齐了，新造出来的兵也得自己跟上，否则会一直杵在出生点。
+    if (form_x >= 0 && form_y >= 0){
+        for (tagArmy& army : info.armies){
+            if (army.Blood <= 0) continue;
+            if (army.Sort == AT_PRIEST || army.Sort == AT_STONE_THROWER) continue;
+            if (army.NowState != HUMAN_STATE_IDLE) continue;          // 正在动手的不打断
+            if (find_distance(army.BlockDR, army.BlockUR, form_x, form_y) <= COHESION_R) continue;
+            const Point g = unit_goal(army.SN, form_x, form_y);
+            open_loop_move_to(army, g.x, g.y, false);                 // 各补各的落点，跟上大部队
+        }
+    }
 
     if (in_battle) return;     // 打起来了就只打仗，不再走拆家/护卫/探路
 
@@ -4696,12 +4829,11 @@ void manage(){
         }
         build_finish();
         army_prepare();
-        fight = 1;
         if (int(info.Human_Num) >= 50){
             if (!fight) attack_log(LOG_FIGHT, "人口 ≥ 50，进入总攻阶段（fight=1）");
             fight = 1;
         }
-        if (fight /*&& info.armies.size() >= ASSAULT_MIN_ARMY*/){
+        if (fight && info.armies.size() >= ASSAULT_MIN_ARMY){
             attack();
         }
         if (!fight){
@@ -4727,6 +4859,7 @@ void UsrAI::processData()
     record_enemy_contact();
     update_walk_ok();          // 记下己方单位走过的格子，供进攻时"沿着验证过的路走"
     refreshFarmerList();
+    update_blood_watch();      // 记录每帧血量：勾引判"有没有人受伤"用
     manage();
     ai.CommitInstruction();
 
