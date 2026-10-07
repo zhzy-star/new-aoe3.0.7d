@@ -1252,6 +1252,19 @@ static bool enemy_cleared(){
     return true;
 }
 
+// 视野里已经没有任何活着的敌兵，只剩敌建筑（箭塔/兵营/武器场…）。
+// 这时候该"猛推硬拆"，和兵线还在时的后撤/勾引彻底分开。
+static bool only_enemy_buildings_left(){
+    for (const tagArmy& e : info.enemy_armies){
+        if (e.Blood > 0) return false;          // 还有活着的敌兵
+    }
+    for (const tagBuilding& b : info.enemy_buildings){
+        (void)b;
+        return true;                            // 没有敌兵、还有敌建筑
+    }
+    return false;
+}
+
 // 敌方"兵线"是否已经清空：视野里没有活着的敌兵，而且这一波兵线已经确认打完
 // （探针摸到武器场一路无兵，或计时判定清空）。转化武器场=胜利，必须等兵线清空
 // 之后才转化，免得身上还挂着一波兵就急着冲进去。
@@ -3954,6 +3967,8 @@ void attack(){
     // 看到敌方来兵（视野里靠近队长 BAIT_SIGHT_R 内）——不管队形齐不齐、有没有挨打，
     // 这就是"来兵了"，该后撤骗兵。
     const bool enemy_incoming = enemy_approaching(leader, BAIT_SIGHT_R);
+    // 只剩敌建筑（没有活着的敌兵）：不后撤、不勾引，走下面的"猛推拆家"分支。
+    const bool only_buildings = only_enemy_buildings_left();
 
     // ===== 兵线：这一条线没清空之前，集结点不变、也不往前压 =====
     if (enemy_incoming){
@@ -4060,7 +4075,7 @@ void attack(){
 
     // 状态判定 + 集结区前进已上移到 run_skirmisher 之前（见上）。
     // ① 后撤（开环）：进入时全队各发一条后退命令，之后只等到位；到位且 idle 就直接进攻。
-    const bool enter_retreat = bait_retreat && !retreat_latched &&
+    const bool enter_retreat = bait_retreat && !retreat_latched && !only_buildings &&
         (attack_phase == AP_ADVANCE || attack_phase == AP_GATHER || attack_phase == AP_SEEK);
     if (enter_retreat){
         int rx, ry;
@@ -4084,7 +4099,7 @@ void attack(){
 
     // ①-2 勾引：前进/接敌之后，看到兵线且有人受伤 -> 全队集结后撤 LURE_RETREAT_STEP 格，再继续进攻。
     const bool lure_ready = (info.GameFrame - lure_frame) * TimePerFrame >= LURE_COOLDOWN_MS;
-    const bool enter_lure = !enter_retreat && assault_started && enemy_line_alive &&
+    const bool enter_lure = !enter_retreat && !only_buildings && assault_started && enemy_line_alive &&
         (attack_phase == AP_ADVANCE || attack_phase == AP_FIGHT) &&
         lure_ready && someone_hurt_recently();
     if (enter_lure){
@@ -4117,6 +4132,7 @@ void attack(){
                        " 格再打 -> " + QString::number(retreat_x) + "," + QString::number(retreat_y));
     }
 
+    if (only_buildings && attack_phase == AP_RETREAT) attack_phase = AP_ADVANCE;  // 只剩建筑：不再退
     if (attack_phase == AP_RETREAT){
         siege_keep_rear(leader, retreat_x, retreat_y);
         // 一回到 idle（且大致退到位）就转进攻；最多退 RETREAT_MAX_MS，到点不管到没到位都强制转，
@@ -4383,6 +4399,44 @@ void attack(){
     if (in_battle) return;     // 打起来了就只打仗，不再走拆家/护卫/探路
 
     if (!stock_advance) return;
+
+    // ===== 只剩敌建筑：猛推硬拆（和后撤/勾引分开）=====
+    // 没有活着的敌兵、只差建筑时：全队往前压，优先拆箭塔，扛着塔的伤害打；
+    // 武器场除外（留给祭司转化，转化=胜利）。目标定下来就不换，直到它没了。
+    if (assault_started && only_buildings){
+        static int siege_only_sn = -1;
+        bool still = false;
+        for (const tagBuilding& b : info.enemy_buildings){
+            if (b.SN == siege_only_sn){ still = true; break; }
+        }
+        if (!still){
+            siege_only_sn = -1;
+            double best = 1e18;
+            const int fx = leader ? leader->BlockDR : center_x;
+            const int fy = leader ? leader->BlockUR : center_y;
+            for (const tagBuilding& b : info.enemy_buildings){
+                if (b.Type == BUILDING_SIEGE) continue;              // 武器场留给祭司
+                const double d = find_distance(fx, fy, b.BlockDR, b.BlockUR);
+                const double score = (b.Type == BUILDING_ARROWTOWER) ? d - 1000.0 : d;  // 箭塔优先
+                if (siege_only_sn < 0 || score < best){ best = score; siege_only_sn = b.SN; }
+            }
+        }
+        if (siege_only_sn >= 0){
+            static int logged_only_b = -1;
+            if (logged_only_b != siege_only_sn){
+                logged_only_b = siege_only_sn;
+                attack_log_now("只剩敌建筑：猛推拆家，集火 SN=" + QString::number(siege_only_sn));
+            }
+            for (tagArmy& army : info.armies){
+                if (army.Blood <= 0) continue;
+                if (army.Sort == AT_PRIEST) continue;                 // 祭司继续转化/治疗
+                if (army.NowState != HUMAN_STATE_IDLE) continue;      // 正在打/走的别打断
+                ai.HumanAction(army.SN, siege_only_sn);               // 扛着塔伤往前打
+            }
+            return;      // 这一帧专心拆家
+        }
+        // 只剩武器场了：交给祭司转化，走下面的原逻辑
+    }
 
     bool in_assault = false;
     // 拆家：只排除武器场（要留给祭司转化），其余敌建筑（含箭塔）都要清掉。
