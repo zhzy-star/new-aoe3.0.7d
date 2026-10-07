@@ -83,7 +83,7 @@ static int retreat_x = -1, retreat_y = -1;      // 开环后撤的落点
 // ===== 勾引（bait-and-retreat）=====
 // 前进/接敌之后，一旦"看到兵线 + 有参战兵受伤"，全队集结后撤 LURE_RETREAT_STEP 格，再继续进攻。
 static const int LURE_RETREAT_STEP   = 2;       // 勾引后撤：全队往后撤几格
-static const int LURE_BAIT_N         = 2;       // 勾引只派这么多个兵去诱敌，其余单位不跟着退
+static const double LURE_BAIT_RATIO  = 0.5;     // 勾引派"大约这么多人"去诱敌，其余单位不跟着退
 static const int LURE_COOLDOWN_MS    = 400;    // 两次勾引之间至少隔这么久
 static const int LURE_HURT_WINDOW_MS = 200;    // 这么久内有人掉过血才算"受伤"
 static int    lure_frame          = -100000;    // 上一次勾引的帧
@@ -4112,8 +4112,8 @@ void attack(){
         }
     }
 
-    // ①-2 勾引（轻量版）：前进/接敌后，看到兵线且有人受伤 -> 只派 1~2 个兵后退 LURE_RETREAT_STEP 格诱敌，
-    //      其他单位不跟着撤、继续进攻（全队后退会丢掉进攻节奏，反而打不动）。
+    // ①-2 勾引（半队诱敌）：前进/接敌后，看到兵线且有人受伤 -> 派"大约一半"的兵后退
+    //      LURE_RETREAT_STEP 格诱敌，另一半原地继续进攻（人太少骗不动，全队退又丢节奏）。
     const bool lure_ready = (info.GameFrame - lure_frame) * TimePerFrame >= LURE_COOLDOWN_MS;
     const bool enter_lure = !enter_retreat && !only_buildings && assault_started && enemy_line_alive &&
         (attack_phase == AP_ADVANCE || attack_phase == AP_FIGHT) &&
@@ -4121,29 +4121,37 @@ void attack(){
     if (enter_lure){
         int ex = -1, ey = -1;
         nearest_visible_enemy(leader, ex, ey);
-        // 挑 1~2 个"离敌人最近"的非祭司/投石车当诱饵
-        auto pick_bait = [&](int excl, double& out_d)->int{
-            int best = -1; out_d = 1e18;
+        // 先数可派的兵（非祭司/非投石车、活着），再挑"离敌人最近"的那一半当诱饵
+        int total = 0;
+        for (const tagArmy& army : info.armies){
+            if (army.Blood <= 0) continue;
+            if (army.Sort == AT_PRIEST || army.Sort == AT_STONE_THROWER) continue;
+            total++;
+        }
+        int want = int(total * LURE_BAIT_RATIO + 0.5);
+        if (want < 1) want = 1;
+        if (want > total) want = total;
+        std::vector<int> picked;
+        for (int k = 0; k < want; k++){
+            int best = -1; double best_d = 1e18;
             for (const tagArmy& army : info.armies){
                 if (army.Blood <= 0) continue;
                 if (army.Sort == AT_PRIEST || army.Sort == AT_STONE_THROWER) continue;
-                if (army.SN == excl) continue;
+                bool dup = false;
+                for (size_t j = 0; j < picked.size(); j++) if (picked[j] == army.SN){ dup = true; break; }
+                if (dup) continue;
                 const double d = (ex >= 0)
                     ? find_distance(army.BlockDR, army.BlockUR, ex, ey)
                     : find_distance(army.BlockDR, army.BlockUR, center_x, center_y);
-                if (best < 0 || d < out_d){ best = army.SN; out_d = d; }
+                if (best < 0 || d < best_d){ best = army.SN; best_d = d; }
             }
-            return best;
-        };
-        double d1 = 0, d2 = 0;
-        const int bait1 = pick_bait(-1, d1);
-        const int bait2 = (LURE_BAIT_N > 1) ? pick_bait(bait1, d2) : -1;
-        const int bait_list[2] = { bait1, bait2 };
+            if (best < 0) break;
+            picked.push_back(best);
+        }
         int sent = 0;
-        for (int k = 0; k < 2; k++){
-            if (bait_list[k] < 0) continue;
+        for (size_t k = 0; k < picked.size(); k++){
             for (tagArmy& army : info.armies){
-                if (army.SN != bait_list[k] || army.Blood <= 0) continue;
+                if (army.SN != picked[k] || army.Blood <= 0) continue;
                 // 退点：从自己位置朝"背离最近敌人"方向退 LURE_RETREAT_STEP 格
                 double bx, by;
                 if (ex >= 0){ bx = double(army.BlockDR - ex); by = double(army.BlockUR - ey); }
@@ -4154,14 +4162,14 @@ void attack(){
                 const int ry = safe(army.BlockUR + int(by / len * LURE_RETREAT_STEP + (by >= 0 ? 0.5 : -0.5)));
                 int sx = rx, sy = ry;
                 if (!find_standable(rx, ry, sx, sy, 0, 6)){ sx = rx; sy = ry; }
-                open_loop_move_to(army, sx, sy, false);                 // 只这 1~2 个退，其余不动
+                open_loop_move_to(army, sx, sy, false);                 // 退的是这一半，其余不动
                 sent++;
                 break;
             }
         }
         if (sent > 0){
             lure_frame = info.GameFrame;
-            attack_log_now("勾引(轻量)：派 " + QString::number(sent) + " 个兵后撤 " +
+            attack_log_now("勾引(半队)：派 " + QString::number(sent) + " 个兵后撤 " +
                            QString::number(LURE_RETREAT_STEP) + " 格诱敌，其余继续进攻");
         }
     }
