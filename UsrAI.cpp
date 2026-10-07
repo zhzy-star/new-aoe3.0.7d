@@ -2986,20 +2986,29 @@ static bool yard_towers_covered(const tagArmy* priest, int yard_x, int yard_y){
     return true;
 }
 
-// 祭司现在能不能安全转化武器场：兵线已清空，且威胁武器场的箭塔都有近战扛着
-// （没塔则直接安全）。等近战到位最多等 PRIEST_WAIT_TOWER_MS，超时就硬上，防卡死。
 // 是不是"该打武器场"了：① 发现了敌方武器场；② 当前没有兵线（先清兵线，别贴上去送）。
 static bool yard_phase_ready(){
     int yx = -1, yy = -1;
     return (enemy_siege_yard(&yx, &yy) >= 0) && !enemy_line_alive;
 }
 
+// 祭司现在能不能上来转化武器场：
+//   ① 发现了武器场  ② 没有兵线  ③ 威胁武器场的敌箭塔都被近战占住了（yard_towers_covered）。
+// 等近战去占塔最多等 PRIEST_WAIT_TOWER_MS，超时就硬上，防卡死。
+// （"祭司正在挨打/刚掉血"不在这里判——那由 priest_survive_step 直接拦下：先撤，本帧根本不转化。）
 static bool yard_convert_ready(const tagArmy* priest){
-    if (!yard_phase_ready()) return false;                        // ① 发现武器场 ② 没有兵线
-    if (priest_tower_locking(priest) >= 0) return false;          // ③ 还有敌箭塔正瞄着祭司：先让别人扛住/先躲
-    if (priest != nullptr && priest->Blood > 0 &&                 // ④ 刚掉过血：先歇着，别回去转化
-        (info.GameFrame - priest_hurt_frame) * TimePerFrame <= PRIEST_HURT_HOLD_MS) return false;
-    return true;
+    if (!yard_phase_ready()){
+        priest_wait_tower_frame = -1;      // 还没到武器场阶段：等待计时清零
+        return false;
+    }
+    int yx = -1, yy = -1;
+    if (enemy_siege_yard(&yx, &yy) < 0) return false;
+    if (yard_towers_covered(priest, yx, yy)){      // ① 塔都被近战占满 -> 可以上来转化
+        priest_wait_tower_frame = -1;
+        return true;
+    }
+    if (priest_wait_tower_frame < 0) priest_wait_tower_frame = info.GameFrame;
+    return (info.GameFrame - priest_wait_tower_frame) * TimePerFrame > PRIEST_WAIT_TOWER_MS;
 }
 
 // 每帧把近战兵分配到武器场边上的敌箭塔下扛伤：返回"该扛的都扛住了"。
