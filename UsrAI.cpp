@@ -104,7 +104,7 @@ static void update_blood_watch(){
         const bool dropped = (it != blood_watch.end() && army.Blood < it->second);
         if (army.Sort == AT_PRIEST){
             if (dropped) priest_hurt_frame = info.GameFrame;    // 祭司挨打了 -> 保卫祭司
-        }else if (army.Sort != AT_STONE_THROWER){
+        }else{
             if (dropped) last_hurt_frame = info.GameFrame;      // 其它参战兵受伤 -> 勾引
         }
         blood_watch[army.SN] = army.Blood;
@@ -116,7 +116,6 @@ static bool someone_hurt_recently(){
 
 // 开环移动原语、投石车后压：实现在后面，这里先声明（要求 1 和 4 是独立可复用函数）
 static void open_loop_move_to(tagArmy& army, int tx, int ty, bool retry_on_stuck);
-static void siege_keep_rear(const tagArmy* leader, int anchor_x, int anchor_y);
 static bool army_in_position(int x, int y, bool require_idle, double radius = -1.0);
 static int  nearest_visible_enemy(const tagArmy* leader, int& ex, int& ey);
 
@@ -1347,7 +1346,6 @@ static bool army_gathered(const tagArmy* leader, int& ax, int& ay){
     int alive_cnt = 0, near_cnt = 0;      // 注意：不要用 near/far 当变量名，Windows 头文件里是宏
     for (const tagArmy& army : info.armies){
         if (army.Blood <= 0 || army.Sort == AT_PRIEST) continue;
-        if (army.Sort == AT_STONE_THROWER) continue;
         alive_cnt++;
         if (find_distance(army.BlockDR, army.BlockUR, ax, ay) <= COHESION_R) near_cnt++;
     }
@@ -1364,7 +1362,6 @@ static bool army_massed(){
     int n = 0;
     for (const tagArmy& army : info.armies){
         if (army.Blood <= 0 || army.Sort == AT_PRIEST) continue;
-        if (army.Sort == AT_STONE_THROWER) continue;
         sx += army.BlockDR; sy += army.BlockUR; n++;
     }
     if (n <= 0) return true;
@@ -1373,7 +1370,6 @@ static bool army_massed(){
     int near_cnt = 0;
     for (const tagArmy& army : info.armies){
         if (army.Blood <= 0 || army.Sort == AT_PRIEST) continue;
-        if (army.Sort == AT_STONE_THROWER) continue;
         if (find_distance(army.BlockDR, army.BlockUR, mx, my) <= COHESION_R) near_cnt++;
     }
     int required = int(n * COHESION_RATIO + 0.5);
@@ -1789,7 +1785,6 @@ static bool army_in_position(int x, int y, bool require_idle, double radius){
     int total = 0, ready = 0;
     for (const tagArmy& army : info.armies){
         if (army.Blood <= 0 || army.Sort == AT_PRIEST) continue;
-        if (army.Sort == AT_STONE_THROWER) continue; // 投石车不算在集结/队形里
         total++;
         if (find_distance(army.BlockDR, army.BlockUR, x, y) > radius) continue;
         if (require_idle && army.NowState != HUMAN_STATE_IDLE) continue;
@@ -1818,52 +1813,11 @@ static int nearest_visible_enemy(const tagArmy* leader, int& ex, int& ey){
     return best_sn;
 }
 
-// 投石车后压（要求 4，独立可复用）：让所有投石车一直待在队伍最后方 SIEGE_REAR_DIST 格，
-// 但把距离控制在投石车射程（DIS_STONE_THROWER）以内，保证还够得着敌人。
-// 只负责站位；开火仍旧交给 focus_enemy_siege / pinpoint_enemy_siege。
-static void siege_keep_rear(const tagArmy* leader, int anchor_x, int anchor_y){
-    const int ax = (leader != nullptr && leader->Blood > 0) ? leader->BlockDR : anchor_x;
-    const int ay = (leader != nullptr && leader->Blood > 0) ? leader->BlockUR : anchor_y;
-    if (ax < 0 || ay < 0) return;
-
-    // 敌方方向：优先本轮锁定目标，其次最近敌情，最后退回到地图对面。
-    int ex = -1, ey = -1;
-    if (scout_dd_x >= 0){ ex = scout_dd_x; ey = scout_dd_y; }
-    else if (rally_target_x >= 0){ ex = rally_target_x; ey = rally_target_y; }
-    else if (last_enemy_contact_x >= 0){ ex = last_enemy_contact_x; ey = last_enemy_contact_y; }
-
-    double bx, by;
-    if (ex >= 0){ bx = double(ax - ex); by = double(ay - ey); }        // 背离敌人 = 队伍后方
-    else { bx = double(ax - (MAP_L - 1 - center_x)); by = double(ay - (MAP_U - 1 - center_y)); }
-    double len = sqrt(bx * bx + by * by);
-    if (len < 0.001){ bx = 1.0; by = 0.0; len = 1.0; }
-    bx /= len; by /= len;
-
-    double rear = double(SIEGE_REAR_DIST);
-    if (ex >= 0){
-        // 射程约束：后压点离敌人不能超出投石车射程（不足就贴近锚点，绝不往敌前顶）。
-        const double range = double(DIS_STONE_THROWER) - 2.0;
-        const double da = find_distance(ax, ay, ex, ey);
-        if (da + rear > range) rear = range - da;
-        if (rear < 0) rear = 0;
-    }
-    const int rx = safe(ax + int(bx * rear + (bx >= 0 ? 0.5 : -0.5)));
-    const int ry = safe(ay + int(by * rear + (by >= 0 ? 0.5 : -0.5)));
-
-    int sx = rx, sy = ry;
-    if (!find_standable(rx, ry, sx, sy, 2, 6) && !can_pass(rx, ry)) return;
-
-    for (tagArmy& army : info.armies){
-        if (army.Sort != AT_STONE_THROWER || army.Blood <= 0) continue;
-        if (army.NowState != HUMAN_STATE_IDLE) continue;      // 正在开火/走路就不打扰
-        if (find_distance(army.BlockDR, army.BlockUR, sx, sy) <= 2.5) continue;
-        open_loop_move_to(army, sx, sy, false);
-    }
-}
-
+// （投石车不再单独"压后"了：它现在和远程单位用同一套移动/站位逻辑。）
+ 
 // 集结（开环版，要求 1）：复用 choose_rally_point 算集结点，全队朝"同一个集结点"各下一条
 // 开环移动命令，之后每帧只统计"到没到集结点半径内"，到位比例够了就返回 true；卡住先不管。
-// 祭司保留危险规避；投石车交给 siege_keep_rear 压后，不参与集结计数。
+// 祭司保留危险规避；投石车现在和远程单位一样参与集结（不再单独压后）。
 //
 // ===== 集结改用粗步长 A*（本轮新增）=====
 //   * 起点 = 这个兵自己的块坐标 (BlockDR, BlockUR)；
@@ -2111,7 +2065,7 @@ static bool gather_open_loop(){
         if (army.Blood <= 0) continue;
         alive++;
         if (army.Sort == AT_PRIEST) continue;
-        if (army.Sort != AT_STONE_THROWER) gatherers++;
+        gatherers++;
     }
     if (alive < ASSAULT_MIN_ARMY) return false;
 
@@ -2138,11 +2092,9 @@ static bool gather_open_loop(){
             }
             continue;
         }
-        if (army.Sort == AT_STONE_THROWER) continue;   // 投石车单独压后
         const Point g = unit_goal(army.SN, rally_x, rally_y);
         astar_gather_move(army, g.x, g.y);             // 粗步长 A*：6~12 格一段，逐点下命令
     }
-    siege_keep_rear(nullptr, rally_x, rally_y);
 
     // 只统计，不再逐帧微操：到位人数 / 在路上人数
     int near_count = 0;
@@ -2150,7 +2102,6 @@ static bool gather_open_loop(){
     for (tagArmy& army : info.armies){
         if (army.Blood <= 0) continue;
         if (army.Sort == AT_PRIEST) continue;
-        if (army.Sort == AT_STONE_THROWER) continue;
         if (army.NowState != HUMAN_STATE_IDLE) moving_count++;
         if (find_distance(army.BlockDR, army.BlockUR, rally_x, rally_y) <= COHESION_R) near_count++;
     }
@@ -2290,13 +2241,11 @@ static bool run_skirmisher(tagArmy* leader){
         const int hold_y = (rally_y >= 0) ? rally_y : target_y;
         if (hold_x >= 0 && hold_y >= 0){
             for (tagArmy& army : info.armies){
-                if (army.Blood <= 0 || army.Sort == AT_PRIEST || army.Sort == AT_STONE_THROWER ||
+                if (army.Blood <= 0 || army.Sort == AT_PRIEST ||
                     army.SN == skirmisher->SN || army.NowState != HUMAN_STATE_IDLE) continue;
                 const Point g = unit_goal(army.SN, hold_x, hold_y);   // 各占集结线上一格，不再每帧换落点
                 open_loop_move_to(army, g.x, g.y, false);
             }
-            // 投石车统一交给 siege_keep_rear 压后（原来这里每帧重发，和开环设计冲突）
-            siege_keep_rear(leader, hold_x, hold_y);
         }
     }
     return true;
@@ -2315,7 +2264,7 @@ static void maintain_priest_guard(tagArmy* priest, tagArmy* leader){
         bool found = false;
         for (const tagArmy& army : info.armies){
             if (army.SN == sn && army.Blood > 0 && army.Sort != AT_PRIEST &&
-                army.Sort != AT_STONE_THROWER && sn != skirmisher_sn){
+                sn != skirmisher_sn){
                 found = true;
                 break;
             }
@@ -2344,7 +2293,7 @@ static void maintain_priest_guard(tagArmy* priest, tagArmy* leader){
         double best = 1e18;
         for (const tagArmy& army : info.armies){
             if (army.Blood <= 0 || army.Sort == AT_PRIEST ||
-                army.Sort == AT_STONE_THROWER || army.SN == skirmisher_sn ||
+                army.SN == skirmisher_sn ||
                 (leader != nullptr && army.SN == leader->SN)) continue;
             if (shield_mode && !is_melee_sort(army.Sort)) continue;   // 当肉盾只派近战
             bool assigned = false;                                    // 正被派去扛塔的不当护卫
@@ -4202,11 +4151,9 @@ void attack(){
             advance_rally_point();                                  // 集结点往敌营方向挪一格（带地形筛选）
             for (tagArmy& army : info.armies){
                 if (army.Sort == AT_PRIEST) continue;
-                if (army.Sort == AT_STONE_THROWER) continue;
                 const Point g = unit_goal(army.SN, rally_x, rally_y);
                 open_loop_move_to(army, g.x, g.y, false);           // 各走各的落点
             }
-            siege_keep_rear(leader, rally_x, rally_y);
             attack_log(LOG_RALLY, "集结区前进(开环): 集结点 " + QString::number(rally_x) + "," +
                        QString::number(rally_y));
         }
@@ -4253,11 +4200,9 @@ void attack(){
             retreat_x = rx; retreat_y = ry;
             for (tagArmy& army : info.armies){
                 if (army.Sort == AT_PRIEST) continue;
-                if (army.Sort == AT_STONE_THROWER) continue;
                 const Point g = unit_goal(army.SN, retreat_x, retreat_y);
                 open_loop_move_to(army, g.x, g.y, false);               // 各退各的落点
             }
-            siege_keep_rear(leader, retreat_x, retreat_y);
             retreat_arrive_r = -1.0;                                    // 骗兵后撤：到位半径用 COHESION_R
             retreat_begin_frame = info.GameFrame;
             attack_phase = AP_RETREAT;
@@ -4303,7 +4248,6 @@ void attack(){
 
     if (only_buildings && attack_phase == AP_RETREAT) attack_phase = AP_ADVANCE;  // 只剩建筑：不再退
     if (attack_phase == AP_RETREAT){
-        siege_keep_rear(leader, retreat_x, retreat_y);
         // 一回到 idle（且大致退到位）就转进攻；最多退 RETREAT_MAX_MS，到点不管到没到位都强制转，
         // 否则战斗中兵一直打架（不是 idle）会永远出不去，卡在后撤里不打也不走。
         const int max_frames = RETREAT_MAX_MS / (TimePerFrame > 0 ? TimePerFrame : 1);
@@ -4314,7 +4258,6 @@ void attack(){
             if (near_sn >= 0){
                 for (tagArmy& army : info.armies){
                     if (army.Sort == AT_PRIEST) continue;
-                    if (army.Sort == AT_STONE_THROWER) continue;
                     ai.HumanAction(army.SN, near_sn);               // 直接进攻就近可见敌人
                 }
                 attack_log_now("后撤到位：直接进攻就近可见敌人 SN=" + QString::number(near_sn));
@@ -4570,7 +4513,7 @@ void attack(){
     if (form_x >= 0 && form_y >= 0){
         for (tagArmy& army : info.armies){
             if (army.Blood <= 0) continue;
-            if (army.Sort == AT_PRIEST || army.Sort == AT_STONE_THROWER) continue;
+            if (army.Sort == AT_PRIEST) continue;
             if (army.NowState != HUMAN_STATE_IDLE) continue;          // 正在动手的不打断
             if (find_distance(army.BlockDR, army.BlockUR, form_x, form_y) <= COHESION_R) continue;
             const Point g = unit_goal(army.SN, form_x, form_y);
@@ -4724,7 +4667,6 @@ void attack(){
                 // 人齐了：全队各下一条开环命令，朝推进目标走（不再逐帧微操）
                 for (tagArmy& army : info.armies){
                     if (army.Sort == AT_PRIEST) continue;
-                    if (army.Sort == AT_STONE_THROWER) continue;
                     const Point g = unit_goal(army.SN, goal_x, goal_y);
                     open_loop_move_to(army, g.x, g.y, false);
                 }
@@ -4732,7 +4674,6 @@ void attack(){
                 // 还没聚齐：就地收拢等大家（开环），队长也不许一个人往前探
                 hold_formation(form_x, form_y, true);
             }
-            siege_keep_rear(leader, goal_x, goal_y);
         }
     }
 }
