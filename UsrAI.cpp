@@ -40,7 +40,7 @@ stage now_stage = STAGE_FIRST;
 
 // 进攻状态：先记录敌情，再在"敌方营地向市镇中心退 RALLY_BACKOFF 格"的线上集结，
 // 人齐了才统一进攻；没集结好就挨打就先后撤把兵骗出来，再一起打。
-static const int ASSAULT_MIN_ARMY = 6;
+static const int ASSAULT_MIN_ARMY = 12;
 static const int RALLY_BACKOFF = 30;      // 集结点：敌营往我方市镇中心方向退这么多格
 static const int RALLY_STAGE_EXTRA = 4;   // 第三阶段集结先在待命线：进攻线再往我方退这么多格
 static const int RETREAT_STEP = 6;       // 没集结好又挨打时，一次往后撤多少格
@@ -1157,7 +1157,7 @@ static bool find_standable(int x, int y, int& out_x, int& out_y, int margin = 2,
 // ===== 进攻队形：等"人差不多齐、位置差不多"再打 =====
 // 队形半径（格）：战斗单位大多聚到锚点这么近，才算人齐了。
 static const double COHESION_R = 20.0;
-static const double COHESION_RATIO = 0.3;      // 至少这么多人靠拢才算齐
+static const double COHESION_RATIO = 0.4;      // 至少这么多人靠拢才算齐
 static const int REGROUP_WAIT_MS = 4000;      // 收拢最长等这么久（有人卡死时的兜底）
 static int regroup_begin_frame = -1;           // 这一轮"没齐"是从哪一帧开始的
 static bool regroup_giveup = false;            // 等太久就按现状推进，直到真的聚齐再恢复
@@ -2726,6 +2726,8 @@ static int priest_attacker(const tagArmy* priest){
 }
 
 static const int PRIEST_HURT_HOLD_MS = 1200;   // 掉血后这么久内都算"危险"：先走，别回去转化
+static const int PRIEST_LOW_HP_PCT = 50;       // 血量低于这个百分比：清兵线时只在队伍后面待着
+static const int PRIEST_REAR_LOW_HP = 10;      // 低血时吊在队长后面几格（平时是 5 格）
 
 // 有没有敌箭塔正瞄着祭司。引擎对箭塔保留了 Project（当前攻击目标 SN，见 tagBuilding::toEnemy），
 // 所以这里能精确知道"塔在打谁"——不用再靠"谁离塔近"去猜。
@@ -4280,6 +4282,11 @@ void attack(){
 
     // 祭司永远跟队伍走（不管剩多少血）：能转化就转化，没人可转化就吊在队长后面
     // 10 格，站住了再给附近残血的队友回血。
+    // 祭司血量低于 50% 且还在清兵线：不转化、不往前凑，吊在队伍后面待着就行。
+    const bool priest_stay_back = (priest != nullptr && priest->Blood > 0 && priest->MaxBlood > 0 &&
+                                   priest->Blood * 100 < priest->MaxBlood * PRIEST_LOW_HP_PCT) &&
+                                  enemy_line_alive;
+
     if (priest && leader && leader != priest){
         attack_log(LOG_PRIEST_MODE, "祭司跟随队长，优先转化投石车");
         if (!priest_fleeing && priest->NowState == HUMAN_STATE_IDLE){
@@ -4295,7 +4302,8 @@ void attack(){
                 }else if (yard_sn >= 0){
                     attack_log(LOG_YARD_WAIT, "武器场已够得着，但兵线没清空/近战还没扛住箭塔：暂不转化");
                 }
-                if (convert_target == -1){
+                // 低血 + 还在清兵线：不转化敌方单位，只吊在队伍后面
+                if (convert_target == -1 && !priest_stay_back){
                     for (const tagArmy& enemy : info.enemy_armies){
                         if (enemy.Blood <= 0) continue;
                         double dis = find_distance(priest->BlockDR, priest->BlockUR, enemy.BlockDR, enemy.BlockUR);
@@ -4339,7 +4347,8 @@ void attack(){
                 else        { bx = leader->BlockDR - aim_x; by = leader->BlockUR - aim_y; }
                 double blen = sqrt(bx * bx + by * by);
                 if (blen < 0.001){ bx = 1.0; by = 0.0; blen = 1.0; }
-                const int REAR = 5;      // 只吊在队长后面 5 格：再靠后既治不到人也转化不到
+                // 低血时再往后退一点（10 格），平时吊在队长后面 5 格
+                const int REAR = priest_stay_back ? PRIEST_REAR_LOW_HP : 5;
                 int hx = safe(leader->BlockDR + int(bx / blen * REAR + (bx >= 0 ? 0.5 : -0.5)));
                 int hy = safe(leader->BlockUR + int(by / blen * REAR + (by >= 0 ? 0.5 : -0.5)));
                 // 落点别扎进敌人堆里：离最近敌人太近就再往外推 6 格（"远一点的地方"）
@@ -4416,7 +4425,7 @@ void attack(){
         priest_guard();      // 血少 / 没有队长 -> 回家、躲塔、脱战回血那套
     }
 
-    if (!priest_fleeing) priest_priority_convert(priest);
+    if (!priest_fleeing && !priest_stay_back) priest_priority_convert(priest);
     maintain_priest_guard(priest, leader);
 
     // ===== 保卫祭司：祭司挨打了 -> 全队先把这个打他的人秒了（放最后，覆盖其它集火）=====
@@ -4897,6 +4906,39 @@ void manage(){
     }
     if (now_stage == STAGE_THIRD){
         keep_builder();   // 先留好专职建造工，再给其它岗位分人
+        // 金矿升级，农场升级
+            for (tagBuilding& building : info.buildings){
+                if (building.Type == BUILDING_MARKET){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_MARKET_GOLD_UPGRADE_FOOD && info.Wood >= BUILDING_MARKET_GOLD_UPGRADE_WOOD){
+                        ai.BuildingAction(building.SN, BUILDING_MARKET_GOLD_UPGRADE);
+                        break;
+                    }
+                }
+                if (building.Type == BUILDING_MARKET){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_MARKET_CRAFT_UPGRADE_FOOD + 20 && info.Wood >= BUILDING_MARKET_CRAFT_UPGRADE_WOOD){
+                        ai.BuildingAction(building.SN, BUILDING_MARKET_CRAFT_UPGRADE);
+                        break;
+                    }
+                }
+            }
+            for (tagBuilding& building : info.buildings){
+                if (building.Type == BUILDING_ARMYCAMP){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_ARMYCAMP_UPGRADE_BROADSWORD_FOOD && info.Gold >= BUILDING_ARMYCAMP_UPGRADE_BROADSWORD_GOLD){
+                        ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_UPGRADE_BROADSWORD);
+                        break;
+                    }
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_ARMYCAMP_RESEARCH_LOGISTICS_FOOD && info.Gold >= BUILDING_ARMYCAMP_RESEARCH_LOGISTICS_GOLD){
+                        ai.BuildingAction(building.SN, BUILDING_ARMYCAMP_RESEARCH_LOGISTICS);
+                        break;
+                    }
+                }
+                if (building.Type == BUILDING_MARKET){
+                    if ((building.ProjectPercent <= 0 || building.ProjectPercent >= 100) && info.Meat >= BUILDING_MARKET_WHEEL_UPGRADE_FOOD && info.Wood >= BUILDING_MARKET_WHEEL_UPGRADE_WOOD){
+                        ai.BuildingAction(building.SN, BUILDING_MARKET_WHEEL_UPGRADE);
+                        break;
+                    }
+                }
+            }
         int farmer_num = int(info.farmers.size()) - 1;
         if (farmer_num >= 20){
             if (fight){
