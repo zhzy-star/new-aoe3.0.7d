@@ -2725,9 +2725,25 @@ static int priest_attacker(const tagArmy* priest){
     return best_sn;
 }
 
-// 祭司是不是处在危险里：有敌人正瞄着他、敌人贴得太近，或者血量在掉。
+static const int PRIEST_HURT_HOLD_MS = 1200;   // 掉血后这么久内都算"危险"：先走，别回去转化
+
+// 有没有敌箭塔正瞄着祭司。引擎对箭塔保留了 Project（当前攻击目标 SN，见 tagBuilding::toEnemy），
+// 所以这里能精确知道"塔在打谁"——不用再靠"谁离塔近"去猜。
+// 返回正在瞄祭司的那座塔的 SN；没有返回 -1。
+static int priest_tower_locking(const tagArmy* priest){
+    if (priest == nullptr || priest->Blood <= 0) return -1;
+    for (const tagBuilding& b : info.enemy_buildings){
+        if (b.Type != BUILDING_ARROWTOWER) continue;   // 只有箭塔保留 Project，别的建筑是 -1
+        if (b.Project == priest->SN) return b.SN;
+    }
+    return -1;
+}
+
+// 祭司是不是处在危险里：被敌箭塔瞄着、刚掉过血、敌人正瞄着他、或敌人贴得太近。
 static bool priest_in_danger(const tagArmy* priest){
     if (priest == nullptr || priest->Blood <= 0) return false;
+    if (priest_tower_locking(priest) >= 0) return true;          // 敌箭塔正瞄着它
+    if ((info.GameFrame - priest_hurt_frame) * TimePerFrame <= PRIEST_HURT_HOLD_MS) return true;  // 最近掉过血
     for (const tagArmy& enemy : info.enemy_armies){
         if (enemy.Blood <= 0) continue;
         if (enemy.WorkObjectSN == priest->SN) return true;      // 正在打祭司
@@ -2799,6 +2815,10 @@ static bool priest_survive_step(tagArmy* priest){
         return false;
     }
     const bool danger = priest_in_danger(priest);
+    // 刚刚变危险（比如刚掉血/刚被塔瞄上）：立刻撤，不等 PRIEST_FLEE_REDO_FRAMES 那个节流
+    static bool priest_danger_prev = false;
+    const bool fresh_danger = (danger && !priest_danger_prev);
+    priest_danger_prev = danger;
     priest_last_blood = priest->Blood;
     if (danger){                                   // 危险没解除就不断续期，别马上回头
         const int hold_frames = PRIEST_FLEE_HOLD_MS / (TimePerFrame > 0 ? TimePerFrame : 1);
@@ -2807,7 +2827,7 @@ static bool priest_survive_step(tagArmy* priest){
     const bool holding = (info.GameFrame < priest_hold_until_frame);
     if (!danger && !holding) return false;
 
-    if (danger && info.GameFrame - priest_flee_cmd_frame >= PRIEST_FLEE_REDO_FRAMES){
+    if (danger && (fresh_danger || info.GameFrame - priest_flee_cmd_frame >= PRIEST_FLEE_REDO_FRAMES)){
         int tx = -1, ty = -1;
         if (priest_flee_target(priest, tx, ty) && tx >= 0 && ty >= 0 &&
             find_distance(priest->BlockDR, priest->BlockUR, tx, ty) > 1.5){
@@ -2900,10 +2920,11 @@ static bool yard_phase_ready(){
 }
 
 static bool yard_convert_ready(const tagArmy* priest){
-    (void)priest;
-    // 该不该去打武器场：① 发现了敌方武器场；② 当前没有兵线。
-    // 兵线还在就先去清兵线——别让祭司贴着武器场/箭塔送人头。
-    return yard_phase_ready();
+    if (!yard_phase_ready()) return false;                        // ① 发现武器场 ② 没有兵线
+    if (priest_tower_locking(priest) >= 0) return false;          // ③ 还有敌箭塔正瞄着祭司：先让别人扛住/先躲
+    if (priest != nullptr && priest->Blood > 0 &&                 // ④ 刚掉过血：先歇着，别回去转化
+        (info.GameFrame - priest_hurt_frame) * TimePerFrame <= PRIEST_HURT_HOLD_MS) return false;
+    return true;
 }
 
 // 每帧把近战兵分配到武器场边上的敌箭塔下扛伤：返回"该扛的都扛住了"。
