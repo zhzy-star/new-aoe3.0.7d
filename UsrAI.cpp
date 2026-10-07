@@ -1106,7 +1106,6 @@ static bool find_standable(int x, int y, int& out_x, int& out_y, int margin = 2,
 static const double COHESION_R = 20.0;
 static const double COHESION_RATIO = 0.6;      // 至少这么多人靠拢才算齐
 static const int REGROUP_WAIT_MS = 4000;      // 收拢最长等这么久（有人卡死时的兜底）
-static int regroup_cmd_frame = -100000;        // 收拢/跟队下令的节流
 static int regroup_begin_frame = -1;           // 这一轮"没齐"是从哪一帧开始的
 static bool regroup_giveup = false;            // 等太久就按现状推进，直到真的聚齐再恢复
 
@@ -1263,31 +1262,107 @@ static bool army_gathered(const tagArmy* leader, int& ax, int& ay){
     return near_cnt >= required;
 }
 
+// ===== 行军：每个兵自己朝固定目标一步步走 =====
+// 目标 (ax, ay) 是固定的集结点/锚点：卡住只改"这一步往哪个方向绕"，绝不改目标。
+// 到位阈值 1 格；卡住判定 = blockDR/blockUR 连续 MOVE_STUCK_LIMIT 帧没变。
+static const double ARRIVE_R = 1.0;          // 到位阈值：离目标 1 格以内就不再下命令
+static const int    STEP_MAX = 16;            // 一次朝目标最多迈几格
+static const int    MOVE_INTERVAL = 20;      // 同一单位最快每 20 帧重下一次命令
+static const int    MOVE_STUCK_LIMIT = 40;   // blockDR/blockUR 连续这么多帧没变 = 卡住
+static const double TURN_DEG[5] = { 0.0, 45.0, -45.0, 90.0, -90.0 };   // 卡住后的绕行档
+
+struct MoveStay {
+    int bx = -100000, by = -100000;   // 上一次 Block 坐标
+    int stay = 0;                     // 连续没变的帧数
+    int turn = 0;                     // 绕行档（0=直走，1..4=左右绕）
+    int last_cmd = -100000;           // 上一次下命令的帧
+    int last_tx = -1, last_ty = -1;   // 上一次下发的落脚格（用来判断"目标没变就别重下"）
+};
+static unordered_map<int, MoveStay> move_stay;
+
+// 让一个军队单位朝 (ax, ay) 走一步（下发的是"中间路点"，不是终点）。返回是否下了命令。
+// retask_moving=false：只招呼"空闲的"和"卡住的"，正在正常走路的不打断；
+//                true：连正在走的也重新指一次（后撤骗兵那种要强行拉回来的场合）。
+static bool moveArmy(tagArmy& army, int ax, int ay, bool retask_moving){
+    if (army.Blood <= 0) return false;
+    if (find_distance(army.BlockDR, army.BlockUR, ax, ay) <= ARRIVE_R) return false;   // 到了
+    MoveStay& st = move_stay[army.SN];
+
+    // —— 卡住检测：只看 blockDR/blockUR 在 MOVE_STUCK_LIMIT 帧内有没有变 ——
+    if (army.BlockDR == st.bx && army.BlockUR == st.by){
+        st.stay++;
+    }else{
+        st.stay = 0; st.turn = 0;                     // 挪窝了就回正
+        st.bx = army.BlockDR; st.by = army.BlockUR;
+    }
+    bool stuck = false;
+    if (st.stay >= MOVE_STUCK_LIMIT){
+        st.turn++;
+        if (st.turn > 4) st.turn = 0;                 // 绕完一圈回正
+        st.stay = 0;
+        stuck = true;
+        ai.DebugText(QString("[进攻] 卡住绕行: SN=") + QString::number(army.SN) +
+                     "（" + soldier_name(army.Sort) + "） 卡在 " +
+                     QString::number(army.BlockDR) + "," + QString::number(army.BlockUR) +
+                     " 目标 " + QString::number(ax) + "," + QString::number(ay) +
+                     " 绕行档 " + QString::number(st.turn));
+    }
+
+    // —— 方向：目标方向按绕行档偏转 ——
+    double dx = double(ax - army.BlockDR), dy = double(ay - army.BlockUR);
+    const double len = sqrt(dx * dx + dy * dy);
+    if (len < 0.001) return false;
+    dx /= len; dy /= len;
+    const double a = TURN_DEG[st.turn] * 3.14159265358979 / 180.0;
+    const double nx = dx * cos(a) - dy * sin(a);
+    const double ny = dx * sin(a) + dy * cos(a);
+
+    // —— 这一步的落点：从大到小试步长，落点必须"能站"（水/建筑/资源都不行）——
+    // 先按"离建筑/资源 ≥2 格"挑；挑不到就放宽到"这一格本身不是障碍"，
+    // 保证永远不会踩到水/建筑/树上，又不会在资源密集处完全走不动。
+    int step = int((len < double(STEP_MAX)) ? len : double(STEP_MAX));
+    if (step < 1) step = 1;
+    const int margin_try[2] = { 2, 0 };
+    int tx = -1, ty = -1;
+    for (int m = 0; m < 2 && tx < 0; m++){
+        for (int s = step; s >= 1; s--){
+            const int cx = safe(army.BlockDR + int(nx * s + (nx >= 0 ? 0.5 : -0.5)));
+            const int cy = safe(army.BlockUR + int(ny * s + (ny >= 0 ? 0.5 : -0.5)));
+            if (cx == army.BlockDR && cy == army.BlockUR) continue;    // 没挪窝
+            if (!army_can_stand(cx, cy, margin_try[m])) continue;      // 落点不合法
+            tx = cx; ty = cy;
+            break;
+        }
+    }
+    if (tx < 0) return false;                     // 这一步没处落，交给下一帧 / 绕行档
+
+    // —— 指令量控制（别把引擎的指令队列刷爆）——
+    if (st.last_cmd == info.GameFrame) return false;              // 同一单位一帧最多一条
+    const bool idle = (army.NowState == HUMAN_STATE_IDLE);
+    if (!idle && !stuck && !retask_moving) return false;          // 正在正常走 -> 不打扰
+    const bool same_target = (tx == st.last_tx && ty == st.last_ty);
+    if (same_target && !idle && !stuck) return false;             // 正在执行同一条 -> 不重下
+    if (!stuck && info.GameFrame - st.last_cmd < MOVE_INTERVAL) return false;   // 节流
+
+    ai.HumanMove(army.SN, (tx + 0.5) * BLOCKSIDELENGTH, (ty + 0.5) * BLOCKSIDELENGTH);
+    st.last_cmd = info.GameFrame;
+    st.last_tx = tx; st.last_ty = ty;
+    return true;
+}
+
 // 把人收拢到锚点周围：掉队的往前靠，冲太前的（含队长）也往回靠。
+// 每个兵自己朝锚点 (ax, ay) 一步步走（moveArmy），锚点固定不变。
 // chase_runaways=true：连"正在往远处跑"的也拦回来（没接战时等人用）；
 // false：只招呼站着不动的，正在冲锋/撤退的不打断（打起来以后收拢用）。
 static void hold_formation(int ax, int ay, bool chase_runaways){
     if (ax < 0 || ay < 0) return;
-    vector<Point> positions = positions_around(ax, ay, 3);
-    if (positions.empty()) return;
-    const bool can_retask = (info.GameFrame - regroup_cmd_frame >= 10);
-    if (can_retask) regroup_cmd_frame = info.GameFrame;
-
-    int slot = 0;
     for (tagArmy& army : info.armies){
         if (army.Blood <= 0 || army.Sort == AT_PRIEST) continue;
-        const double d = find_distance(army.BlockDR, army.BlockUR, ax, ay);
-        if (d <= COHESION_R) continue;                  // 已经在队形里了，不折腾
-        if (army.NowState != HUMAN_STATE_IDLE){
-            if (!chase_runaways || !can_retask) continue;
-            const double bx = double(army.DR0) / BLOCKSIDELENGTH;
-            const double by = double(army.UR0) / BLOCKSIDELENGTH;
-            if (sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay)) <= d + 1.0) continue;
+        // 已经在队形范围内的人不再下指令（省指令量：战场上几十号人不该每帧都被重指）
+        if (find_distance(army.BlockDR, army.BlockUR, ax, ay) <= COHESION_R) continue;
+        if (army.NowState == HUMAN_STATE_IDLE){
+            moveArmy(army, ax, ay, chase_runaways);
         }
-        const Point& target = positions[slot % (int)positions.size()];
-        slot++;
-        ai.HumanMove(army.SN, (target.x + 0.5) * BLOCKSIDELENGTH,
-                     (target.y + 0.5) * BLOCKSIDELENGTH);
     }
 }
 
@@ -1321,13 +1396,10 @@ static void retreat_army(int ax, int ay){
 // "队长走过的路"（已验证能走的格子）往前追，全队走同一条路，不会各自乱撞。
 static void follow_leader(const tagArmy* leader){
     if (leader == nullptr || leader->Blood <= 0) return;
-    vector<Point> positions = positions_around(leader->BlockDR, leader->BlockUR, 3);
-    if (positions.empty()) return;
     // 队长的路迹是否还新鲜：太老（说明中间打了仗/绕了别的路）就别拿来当向导
     const bool trail_fresh = !march_trail.empty() &&
         find_distance(march_trail.back().x, march_trail.back().y,
                       leader->BlockDR, leader->BlockUR) <= 40.0;
-    int slot = 0;
     for (tagArmy& army : info.armies){
         if (army.Blood <= 0 || army.Sort == AT_PRIEST) continue;
         if (army.SN == leader->SN) continue;
@@ -1359,10 +1431,8 @@ static void follow_leader(const tagArmy* leader){
                 continue;
             }
         }
-        const Point& target = positions[slot % (int)positions.size()];
-        slot++;
-        ai.HumanMove(army.SN, (target.x + 0.5) * BLOCKSIDELENGTH,
-                     (target.y + 0.5) * BLOCKSIDELENGTH);
+        // 没跟丢太远：朝队长位置自己一步步走过去（目标=队长，不会因为谁卡住而改）
+        moveArmy(army, leader->BlockDR, leader->BlockUR, false);
     }
 }
 
@@ -1544,37 +1614,29 @@ static vector<Point> rally_positions(){
 }
 
 // 进攻前的集结状态机。返回 true 才允许后续 attack() 推进和接战。
-// 集结期间"卡住就换点"：只要一个兵还没走到它自己的落点，且连续 GATHER_STAY_LIMIT 帧
-// Block 坐标一点没动，就判定它卡住了（被建筑/河/树/拥堵挡住），换一个候选落点再试，
-// 而不是对同一个点反复重发命令干等。思路沿用 find_enemy / march_step 那套"原地不动够久就换点"。
-// positions 来自 rally_positions()，水/建筑/资源都筛过了，换过去仍然合法。
-static const int GATHER_STAY_LIMIT = 60;       // 连续这么多帧 Block 坐标没动 = 卡住
-struct GatherStay {
-    int    bx = -100000, by = -100000;         // 上一次 Block 坐标
-    double dx = -1e9, dy = -1e9;               // 上一次细节坐标（只用于打 debug 文本）
-    int    stay = 0;                           // 连续 Block 坐标没变的帧数
-    int    step = 0;                           // 已经换到第几个候选落点
-};
-static unordered_map<int, GatherStay> gather_stay;
+// 集结落点固定：每个兵都朝"自己的落点"走（用 moveArmy 一步步过去），谁卡住由 moveArmy
+// 自己绕行——绝不因为某个兵卡住就换集结点/换落点。落点来自 rally_positions()，
+// 水/建筑/资源都筛过了。
 
 // ===== 卡住诊断（全军扫描）=====
-// 上面那套只在"集结换点"这支里报；但军队卡住时未必是集结在驱动它（也可能是跟队
-// follow_leader / 推进 march_step）。这里独立再扫一遍全军：谁连续 GATHER_STAY_LIMIT
-// 帧 Block 坐标没变，就报一条 DebugText，把"卡在哪一格、什么状态、引擎给的目的小坐标"
-// 一起打出来。用单独的计数表，不和 gather_target_slot 抢同一个 stay。
-static unordered_map<int, GatherStay> stuck_scan;
+// moveArmy 自己负责"卡住就绕行"；这里只是把"谁卡住了"打一条 DebugText 出来，方便定位
+// （不管这一帧是集结、跟队、推进还是防守在驱动军队）。用单独的计数表，不和 moveArmy 抢。
+struct StuckScan {
+    int bx = -100000, by = -100000;   // 上一次 Block 坐标
+    int stay = 0;                     // 连续没变的帧数
+};
+static unordered_map<int, StuckScan> stuck_scan;
 static void scan_stuck_armies(){
     for (tagArmy& army : info.armies){
         if (army.Blood <= 0) continue;
-        GatherStay& st = stuck_scan[army.SN];
+        StuckScan& st = stuck_scan[army.SN];
         if (army.BlockDR == st.bx && army.BlockUR == st.by){
             st.stay++;
         }else{
             st.stay = 0;
             st.bx = army.BlockDR; st.by = army.BlockUR;
         }
-        st.dx = army.DR; st.dy = army.UR;
-        if (st.stay == GATHER_STAY_LIMIT){      // 刚卡够 60 帧那一帧报一次，不刷屏
+        if (st.stay == MOVE_STUCK_LIMIT){      // 刚卡够那一帧报一次，不刷屏
             ai.DebugText(QString("[进攻] 卡住: SN=") + QString::number(army.SN) +
                          "（" + soldier_name(army.Sort) + "） 卡在 " +
                          QString::number(army.BlockDR) + "," + QString::number(army.BlockUR) +
@@ -1586,39 +1648,6 @@ static void scan_stuck_armies(){
                          " 兵力=" + QString::number(army.Blood) + "/" + QString::number(army.MaxBlood));
         }
     }
-}
-
-// 这个单位本帧该去的落点下标：没卡住就是 home；卡住就往后错 step 个候选点。
-// 卡住只看 Block 坐标：被卡住的兵一般还挂在 WALK 状态、原地小幅抖，细节坐标会来回变，
-// 拿细节坐标去判反而会漏掉"挤不进去"的那种。
-static int gather_target_slot(tagArmy& army, int home, const vector<Point>& positions, bool& stuck){
-    stuck = false;
-    const int n = (int)positions.size();
-    if (n <= 0 || home < 0 || home >= n) return home;
-    GatherStay& st = gather_stay[army.SN];
-    // 已经站在自己的落点上：站着不动是正常的，不算卡住
-    if (find_distance(army.BlockDR, army.BlockUR, positions[home].x, positions[home].y) <= 2.5){
-        st.stay = 0; st.step = 0;
-        st.bx = army.BlockDR; st.by = army.BlockUR;
-        st.dx = army.DR; st.dy = army.UR;
-        return home;
-    }
-    if (army.BlockDR == st.bx && army.BlockUR == st.by){
-        st.stay++;
-    }else{
-        st.stay = 0;
-        st.bx = army.BlockDR; st.by = army.BlockUR;
-    }
-    st.dx = army.DR; st.dy = army.UR;
-    if (st.stay >= GATHER_STAY_LIMIT){        // 卡够了：换下一个候选落点、重新计时
-        if (n > 1){
-            st.step++;
-            if (st.step >= n) st.step = 0;
-        }
-        st.stay = 0;
-        stuck = true;
-    }
-    return (home + st.step) % n;
 }
 
 static bool gather_army(){
@@ -1663,53 +1692,17 @@ static bool gather_army(){
         if (army.Blood <= 0) continue;
         if (army.Sort != AT_PRIEST && army.NowState != HUMAN_STATE_IDLE) moving_count++;
         if (army.Sort == AT_PRIEST){
-            bool stuck = false;
-            const int use = gather_target_slot(army, priest_slot, positions, stuck);
-            const Point& p = positions[use];
-            if (stuck){
-                const Point& old = positions[priest_slot];
-                ai.DebugText(QString("[进攻] 集结卡住换点: SN=") + QString::number(army.SN) +
-                             "（祭司） 卡在 " + QString::number(army.BlockDR) + "," +
-                             QString::number(army.BlockUR) + " 状态=" + QString::number(army.NowState) +
-                             " 细节 " + QString::number(army.DR, 'f', 1) + "," +
-                             QString::number(army.UR, 'f', 1) + " 原落点 " +
-                             QString::number(old.x) + "," + QString::number(old.y) + " -> " +
-                             QString::number(p.x) + "," + QString::number(p.y));
-            }
-            // 卡住时无视 NowState（卡住的兵本来就是 WALK），直接重新下令换点
-            if (stuck ||
-                ((army.NowState == HUMAN_STATE_IDLE || reorder) &&
-                 find_distance(army.BlockDR, army.BlockUR, p.x, p.y) > 2.5)){
-                ai.HumanMove(army.SN, (p.x + 0.5) * BLOCKSIDELENGTH,
-                             (p.y + 0.5) * BLOCKSIDELENGTH);
-            }
+            // 祭司固定去最靠后的那个落点，自己一步步走过去
+            const Point& p = positions[priest_slot];
+            moveArmy(army, p.x, p.y, reorder);
             if (find_distance(army.BlockDR, army.BlockUR, rally_x, rally_y) <= 5.0) near_count++;
             continue;
         }
         if (slot_index == priest_slot) slot_index++;
         if (slot_index >= (int)positions.size()) slot_index = (int)positions.size() - 1;
-        const int home = slot_index++;
-        bool stuck = false;
-        const int use = gather_target_slot(army, home, positions, stuck);
-        const Point& rally_position = positions[use];
-        if (stuck){
-            const Point& old = positions[home];
-            ai.DebugText(QString("[进攻] 集结卡住换点: SN=") + QString::number(army.SN) +
-                         "（" + soldier_name(army.Sort) + "） 卡在 " +
-                         QString::number(army.BlockDR) + "," + QString::number(army.BlockUR) +
-                         " 状态=" + QString::number(army.NowState) +
-                         " 细节 " + QString::number(army.DR, 'f', 1) + "," +
-                         QString::number(army.UR, 'f', 1) + " 原落点 " +
-                         QString::number(old.x) + "," + QString::number(old.y) + " -> " +
-                         QString::number(rally_position.x) + "," + QString::number(rally_position.y));
-        }
-        // 卡住时无视 NowState（卡住的兵本来就是 WALK），直接重新下令换点
-        if (stuck ||
-            ((army.NowState == HUMAN_STATE_IDLE || reorder) &&
-             find_distance(army.BlockDR, army.BlockUR, rally_position.x, rally_position.y) > 2.5)){
-            ai.HumanMove(army.SN, (rally_position.x + 0.5) * BLOCKSIDELENGTH,
-                         (rally_position.y + 0.5) * BLOCKSIDELENGTH);
-        }
+        const Point& rally_position = positions[slot_index++];
+        // 每个兵朝自己固定的落点走；卡住由 moveArmy 自己绕行，落点不变
+        moveArmy(army, rally_position.x, rally_position.y, reorder);
         if (find_distance(army.BlockDR, army.BlockUR, rally_x, rally_y) <= 5.0) near_count++;
     }
 
@@ -3394,7 +3387,7 @@ void attack(){
     }
 
     bool rally_waiting = false;
-    if (stock_advance && (int)info.armies.size() >= ASSAULT_MIN_ARMY &&
+    if (/*stock_advance && */(int)info.armies.size() >= ASSAULT_MIN_ARMY &&
         last_enemy_contact_x >= 0){
         rally_waiting = !gather_army() && !assault_started;
     }
@@ -4205,11 +4198,12 @@ void manage(){
         }
         build_finish();
         army_prepare();
+        fight = 1;
         if (int(info.Human_Num) >= 50){
             if (!fight) attack_log(LOG_FIGHT, "人口 ≥ 50，进入总攻阶段（fight=1）");
             fight = 1;
         }
-        if (fight && info.armies.size() >= ASSAULT_MIN_ARMY){
+        if (fight /*&& info.armies.size() >= ASSAULT_MIN_ARMY*/){
             attack();
         }
         if (!fight){
