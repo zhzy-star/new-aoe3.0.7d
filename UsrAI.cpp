@@ -40,7 +40,7 @@ stage now_stage = STAGE_FIRST;
 
 // 进攻状态：先记录敌情，再在"敌方营地向市镇中心退 RALLY_BACKOFF 格"的线上集结，
 // 人齐了才统一进攻；没集结好就挨打就先后撤把兵骗出来，再一起打。
-static const int ASSAULT_MIN_ARMY = 16;
+static const int ASSAULT_MIN_ARMY = 6;
 static const int RALLY_BACKOFF = 28;      // 集结点：敌营往我方市镇中心方向退这么多格
 static const int RALLY_STAGE_EXTRA = 6;   // 第三阶段集结先在待命线：进攻线再往我方退这么多格
 static const int RETREAT_STEP = 6;       // 没集结好又挨打时，一次往后撤多少格
@@ -50,7 +50,7 @@ static const int RALLY_STOP_DIST = 6;     // 集结点最多压到离敌营这�
 static const int LINE_CLEAR_MS = 600;    // 连续这么久不接敌，才算这条兵线清空了
 static const int RALLY_ADVANCE_MS = 400; // 清空之后，每这么久把集结点往前挪一步
 static const int RALLY_WAIT_MS = 3000;   // 集结最多等这么久，再等不出来就按现状推进（防卡死）
-static const double BAIT_SIGHT_R = 22.0;  // 队长这个范围内看到敌兵 = "来兵了"，立刻后撤
+static const double BAIT_SIGHT_R = 16.0;  // 队长这个范围内看到敌兵 = "来兵了"，立刻后撤
 static const double PROBE_ARRIVE_R = 4.0; // 探针走到离目标这么近，就算"摸到武器场了"
 static bool probe_line_clear = false;     // 探针一路摸到武器场、全程没遇到兵线 -> 兵线清空
 static bool enemy_line_alive = false;     // 当前这条兵线还在不在
@@ -4070,7 +4070,9 @@ void attack(){
     }
 
     // 能打的前提：敌人已经贴上来（队长 12 格内）而且我们人齐了。
-    const bool can_fight = (in_battle && gathered);
+    // 用 army_massed()（只看大部队在不在重心附近）而不是 gathered：
+    // gathered 会因为"队长(=突击者)出去探路"变 false，导致贴到脸上也不开打。
+    const bool can_fight = (in_battle && army_massed());
     // 看到敌方来兵、但眼下打不了（没贴上或没齐）就立刻后撤——不管队形齐没齐、
     // 有没有挨打、挂在哪个阶段。把敌人从营地里引到集结区，再统一打。
     const bool bait_retreat = (assault_started && !can_fight && enemy_incoming);
