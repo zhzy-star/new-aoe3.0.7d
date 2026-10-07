@@ -83,7 +83,7 @@ static int retreat_x = -1, retreat_y = -1;      // 开环后撤的落点
 // ===== 勾引（bait-and-retreat）=====
 // 前进/接敌之后，一旦"看到兵线 + 有参战兵受伤"，全队集结后撤 LURE_RETREAT_STEP 格，再继续进攻。
 static const int LURE_RETREAT_STEP   = 2;       // 勾引后撤：全队往后撤几格
-static const double LURE_BAIT_RATIO  = 0.5;     // 勾引派"大约这么多人"去诱敌，其余单位不跟着退
+static const double LURE_BAIT_RATIO  = 0.4;     // 勾引派"大约这么多人"去诱敌，其余单位不跟着退
 static const int LURE_COOLDOWN_MS    = 400;    // 两次勾引之间至少隔这么久
 static const int LURE_HURT_WINDOW_MS = 200;    // 这么久内有人掉过血才算"受伤"
 static int    lure_frame          = -100000;    // 上一次勾引的帧
@@ -1157,7 +1157,7 @@ static bool find_standable(int x, int y, int& out_x, int& out_y, int margin = 2,
 // ===== 进攻队形：等"人差不多齐、位置差不多"再打 =====
 // 队形半径（格）：战斗单位大多聚到锚点这么近，才算人齐了。
 static const double COHESION_R = 20.0;
-static const double COHESION_RATIO = 0.6;      // 至少这么多人靠拢才算齐
+static const double COHESION_RATIO = 0.3;      // 至少这么多人靠拢才算齐
 static const int REGROUP_WAIT_MS = 4000;      // 收拢最长等这么久（有人卡死时的兜底）
 static int regroup_begin_frame = -1;           // 这一轮"没齐"是从哪一帧开始的
 static bool regroup_giveup = false;            // 等太久就按现状推进，直到真的聚齐再恢复
