@@ -4379,13 +4379,15 @@ void attack(){
             double best_score = 0;
             if (priest->ConvertCooldown <= 0){
                 // ① 最高优先：敌方武器场（本局胜利条件就是把它转化过来）
-                //    但必须等兵线清空、且边上箭塔有近战扛住（yard_convert_ready）才转化
-                const int yard_sn = yard_in_reach(priest);
+                //    条件由 yard_convert_ready() 把关：发现武器场 + 没兵线 + 边上箭塔都被近战占住
+                //    （塔被拆光了也算"占住"）。距离不用自己算——引擎会带着祭司走过去，
+                //    转化建筑本来就要贴到建筑边上（见 Core_CondiFunc 里祭司转化建筑的 disAttack）。
+                const int yard_sn = enemy_siege_yard();
                 if (yard_sn >= 0 && yard_convert_ready(priest)){
                     convert_target = yard_sn;
                     attack_log(LOG_PRIEST_CONVERT, "祭司转化敌方武器场: SN=" + QString::number(yard_sn));
                 }else if (yard_sn >= 0){
-                    attack_log(LOG_YARD_WAIT, "武器场已够得着，但兵线没清空/近战还没扛住箭塔：暂不转化");
+                    attack_log(LOG_YARD_WAIT, "看到武器场，但兵线没清空/箭塔还没被占住：暂不转化");
                 }
                 // 低血 + 还在清兵线：不转化敌方单位，只吊在队伍后面
                 if (convert_target == -1 && !priest_stay_back){
