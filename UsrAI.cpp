@@ -2893,13 +2893,17 @@ static bool yard_towers_covered(const tagArmy* priest, int yard_x, int yard_y){
 
 // 祭司现在能不能安全转化武器场：兵线已清空，且威胁武器场的箭塔都有近战扛着
 // （没塔则直接安全）。等近战到位最多等 PRIEST_WAIT_TOWER_MS，超时就硬上，防卡死。
+// 是不是"该打武器场"了：① 发现了敌方武器场；② 当前没有兵线（先清兵线，别贴上去送）。
+static bool yard_phase_ready(){
+    int yx = -1, yy = -1;
+    return (enemy_siege_yard(&yx, &yy) >= 0) && !enemy_line_alive;
+}
+
 static bool yard_convert_ready(const tagArmy* priest){
     (void)priest;
-    int yx = -1, yy = -1;
-    if (enemy_siege_yard(&yx, &yy) < 0) return false;        // 还没看到武器场
-    // 直接转化：不再等"兵线清空 + 近战把塔全扛住"。祭司挨打就由 priest_survive_step
-    // 把它拉出箭塔射程，其他单位继续扛塔（见 priest_flee_target）。
-    return true;
+    // 该不该去打武器场：① 发现了敌方武器场；② 当前没有兵线。
+    // 兵线还在就先去清兵线——别让祭司贴着武器场/箭塔送人头。
+    return yard_phase_ready();
 }
 
 // 每帧把近战兵分配到武器场边上的敌箭塔下扛伤：返回"该扛的都扛住了"。
@@ -2907,7 +2911,7 @@ static bool tank_enemy_towers_for_priest(tagArmy* priest){
     tank_assigned_sn.clear();                                // 本帧重新点名
     int yard_x = -1, yard_y = -1;
     if (enemy_siege_yard(&yard_x, &yard_y) < 0) return true; // 没看到武器场
-    if (!wave_cleared()) return false;                       // 兵线没清空：先清兵，不管塔
+    if (enemy_line_alive) return false;                      // 还有兵线：先清兵，不管塔
 
     int t_sn[8], t_x[8], t_y[8];
     const int tn = yard_threat_towers(yard_x, yard_y, t_sn, t_x, t_y, 8);
