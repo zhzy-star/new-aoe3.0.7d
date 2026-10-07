@@ -84,7 +84,6 @@ static int retreat_x = -1, retreat_y = -1;      // 开环后撤的落点
 // 前进/接敌之后，一旦"看到兵线 + 有参战兵受伤"：近战兵后撤 LURE_RETREAT_STEP 格诱敌，
 // 远程兵种（含投石车）不跟着退、一直进攻。
 static const int LURE_RETREAT_STEP   = 2;       // 勾引后撤：近战往后撤几格
-static const double LURE_MELEE_RATIO = 0.75;    // 只派这么多比例的近战去勾引，其余近战继续进攻
 static const int LURE_COOLDOWN_MS    = 400;    // 两次勾引之间至少隔这么久
 static const int LURE_HURT_WINDOW_MS = 200;    // 这么久内有人掉过血才算"受伤"
 static int    lure_frame          = -100000;    // 上一次勾引的帧
@@ -4277,59 +4276,28 @@ void attack(){
     if (enter_lure){
         int ex = -1, ey = -1;
         nearest_visible_enemy(leader, ex, ey);
-        // 先数活着的近战（不含祭司），只派其中约 LURE_MELEE_RATIO（四分之三）去勾引
-        int melee_n = 0;
-        for (const tagArmy& army : info.armies){
+        int sent = 0;
+        // 全部近战（不含祭司、不含远程/投石车）都去勾引：各自朝背离最近敌人的方向退 LURE_RETREAT_STEP 格
+        for (tagArmy& army : info.armies){
             if (army.Blood <= 0) continue;
             if (army.Sort == AT_PRIEST) continue;
-            if (!is_melee_sort(army.Sort)) continue;
-            melee_n++;
-        }
-        int want = int(melee_n * LURE_MELEE_RATIO + 0.999);     // 向上取整
-        if (want < 1) want = 1;
-        if (want > melee_n) want = melee_n;
-        // 挑"离敌人最近"的前 want 个近战当诱饵（剩下的近战留在原地进攻）
-        std::vector<int> picked;
-        for (int k = 0; k < want; k++){
-            int best = -1; double best_d = 1e18;
-            for (const tagArmy& army : info.armies){
-                if (army.Blood <= 0) continue;
-                if (army.Sort == AT_PRIEST) continue;
-                if (!is_melee_sort(army.Sort)) continue;
-                bool dup = false;
-                for (size_t j = 0; j < picked.size(); j++) if (picked[j] == army.SN){ dup = true; break; }
-                if (dup) continue;
-                const double d = (ex >= 0)
-                    ? find_distance(army.BlockDR, army.BlockUR, ex, ey)
-                    : find_distance(army.BlockDR, army.BlockUR, center_x, center_y);
-                if (best < 0 || d < best_d){ best = army.SN; best_d = d; }
-            }
-            if (best < 0) break;
-            picked.push_back(best);
-        }
-        int sent = 0;
-        for (size_t k = 0; k < picked.size(); k++){
-            for (tagArmy& army : info.armies){
-                if (army.SN != picked[k] || army.Blood <= 0) continue;
-                // 退点：从自己位置朝"背离最近敌人"方向退 LURE_RETREAT_STEP 格
-                double bx, by;
-                if (ex >= 0){ bx = double(army.BlockDR - ex); by = double(army.BlockUR - ey); }
-                else        { bx = double(center_x - army.BlockDR); by = double(center_y - army.BlockUR); }
-                double len = sqrt(bx * bx + by * by);
-                if (len < 0.001){ bx = 1.0; by = 0.0; len = 1.0; }
-                const int rx = safe(army.BlockDR + int(bx / len * LURE_RETREAT_STEP + (bx >= 0 ? 0.5 : -0.5)));
-                const int ry = safe(army.BlockUR + int(by / len * LURE_RETREAT_STEP + (by >= 0 ? 0.5 : -0.5)));
-                int sx = rx, sy = ry;
-                if (!find_standable(rx, ry, sx, sy, 0, 6)){ sx = rx; sy = ry; }
-                open_loop_move_to(army, sx, sy, false);     // 只有这 3/4 近战退，其余不动
-                sent++;
-                break;
-            }
+            if (!is_melee_sort(army.Sort)) continue;    // 远程/投石车不跟着退，继续进攻
+            double bx, by;
+            if (ex >= 0){ bx = double(army.BlockDR - ex); by = double(army.BlockUR - ey); }
+            else        { bx = double(center_x - army.BlockDR); by = double(center_y - army.BlockUR); }
+            double len = sqrt(bx * bx + by * by);
+            if (len < 0.001){ bx = 1.0; by = 0.0; len = 1.0; }
+            const int rx = safe(army.BlockDR + int(bx / len * LURE_RETREAT_STEP + (bx >= 0 ? 0.5 : -0.5)));
+            const int ry = safe(army.BlockUR + int(by / len * LURE_RETREAT_STEP + (by >= 0 ? 0.5 : -0.5)));
+            int sx = rx, sy = ry;
+            if (!find_standable(rx, ry, sx, sy, 0, 6)){ sx = rx; sy = ry; }
+            open_loop_move_to(army, sx, sy, false);         // 所有近战都退，远程不动
+            sent++;
         }
         if (sent > 0){
             lure_frame = info.GameFrame;
-            attack_log_now("勾引(近战3/4)：派 " + QString::number(sent) + "/" + QString::number(melee_n) +
-                           " 个近战后撤 " + QString::number(LURE_RETREAT_STEP) + " 格诱敌，其余继续进攻");
+            attack_log_now("勾引(近战)：派 " + QString::number(sent) + " 个近战后撤 " +
+                           QString::number(LURE_RETREAT_STEP) + " 格诱敌，远程继续进攻");
         }
     }
 
