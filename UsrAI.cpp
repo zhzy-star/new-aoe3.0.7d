@@ -41,8 +41,8 @@ stage now_stage = STAGE_FIRST;
 // 进攻状态：先记录敌情，再在"敌方营地向市镇中心退 RALLY_BACKOFF 格"的线上集结，
 // 人齐了才统一进攻；没集结好就挨打就先后撤把兵骗出来，再一起打。
 static const int ASSAULT_MIN_ARMY = 6;
-static const int RALLY_BACKOFF = 28;      // 集结点：敌营往我方市镇中心方向退这么多格
-static const int RALLY_STAGE_EXTRA = 6;   // 第三阶段集结先在待命线：进攻线再往我方退这么多格
+static const int RALLY_BACKOFF = 30;      // 集结点：敌营往我方市镇中心方向退这么多格
+static const int RALLY_STAGE_EXTRA = 4;   // 第三阶段集结先在待命线：进攻线再往我方退这么多格
 static const int RETREAT_STEP = 6;       // 没集结好又挨打时，一次往后撤多少格
 static const int RALLY_ADVANCE_STEP = 4;  // 清掉一波兵线后，集结点往敌营方向挪几格
 static const int RALLY_SEARCH_R = 12;      // 集结点前移的搜索半径上限（格）：2..4 一圈圈往外找
@@ -3929,10 +3929,10 @@ void attack(){
 
     const double ATTACK_R = 12.0;
     auto near_party = [&](int x, int y)->bool{
-        if (leader){
-            return find_distance(leader->BlockDR, leader->BlockUR, x, y) <= ATTACK_R;
-        }
-        for (tagArmy& army : info.armies){
+        // 以"全队任何一个人"为准，不再只看队长——队长(突击者)出去探路时，
+        // 只看队长会连"敌人已经贴到队伍身上"都不算接敌，于是只会一直后撤。
+        for (const tagArmy& army : info.armies){
+            if (army.Blood <= 0) continue;
             if (find_distance(army.BlockDR, army.BlockUR, x, y) <= ATTACK_R) return true;
         }
         return false;
@@ -4075,7 +4075,8 @@ void attack(){
     const bool can_fight = (in_battle && army_massed());
     // 看到敌方来兵、但眼下打不了（没贴上或没齐）就立刻后撤——不管队形齐没齐、
     // 有没有挨打、挂在哪个阶段。把敌人从营地里引到集结区，再统一打。
-    const bool bait_retreat = (assault_started && !can_fight && enemy_incoming);
+    // 只在"真的在挨打"且打不了时才全队后撤——光看到兵不撤，否则连开打的机会都没有。
+    const bool bait_retreat = (assault_started && !can_fight && enemy_incoming && army_under_attack());
     static bool logged_bait = false;
     if (bait_retreat != logged_bait){
         logged_bait = bait_retreat;
