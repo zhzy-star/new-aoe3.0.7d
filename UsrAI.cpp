@@ -42,9 +42,10 @@ stage now_stage = STAGE_FIRST;
 // 人齐了才统一进攻；没集结好就挨打就先后撤把兵骗出来，再一起打。
 static const int ASSAULT_MIN_ARMY = 16;
 static const int RALLY_BACKOFF = 28;      // 集结点：敌营往我方市镇中心方向退这么多格
+static const int RALLY_STAGE_EXTRA = 6;   // 第三阶段集结先在待命线：进攻线再往我方退这么多格
 static const int RETREAT_STEP = 6;       // 没集结好又挨打时，一次往后撤多少格
-static const int RALLY_ADVANCE_STEP = 3;  // 清掉一波兵线后，集结点往敌营方向挪几格
-static const int RALLY_SEARCH_R = 4;      // 集结点前移的搜索半径上限（格）：2..4 一圈圈往外找
+static const int RALLY_ADVANCE_STEP = 4;  // 清掉一波兵线后，集结点往敌营方向挪几格
+static const int RALLY_SEARCH_R = 12;      // 集结点前移的搜索半径上限（格）：2..4 一圈圈往外找
 static const int RALLY_STOP_DIST = 6;     // 集结点最多压到离敌营这么近，再近就直接打营
 static const int LINE_CLEAR_MS = 600;    // 连续这么久不接敌，才算这条兵线清空了
 static const int RALLY_ADVANCE_MS = 400; // 清空之后，每这么久把集结点往前挪一步
@@ -81,7 +82,7 @@ static int retreat_x = -1, retreat_y = -1;      // 开环后撤的落点
 
 // ===== 勾引（bait-and-retreat）=====
 // 前进/接敌之后，一旦"看到兵线 + 有参战兵受伤"，全队集结后撤 LURE_RETREAT_STEP 格，再继续进攻。
-static const int LURE_RETREAT_STEP   = 3;       // 勾引后撤：全队往后撤几格
+static const int LURE_RETREAT_STEP   = 2;       // 勾引后撤：全队往后撤几格
 static const int LURE_COOLDOWN_MS    = 400;    // 两次勾引之间至少隔这么久
 static const int LURE_HURT_WINDOW_MS = 200;    // 这么久内有人掉过血才算"受伤"
 static int    lure_frame          = -100000;    // 上一次勾引的帧
@@ -1011,10 +1012,10 @@ static double enemy_range_blocks(int sort){
     default:                  return 1.0;                            // 近战：贴脸算 1 格
     }
 }
-
+int find_enemy_ = 0;
 static bool can_pass(int x, int y){
     int t = (*info.theMap)[x][y].type;
-    if (t == MAPPATTERN_OCEAN || t == MAPPATTERN_SHOAL) return false;            // 海/河：不能走
+    if (t == MAPPATTERN_OCEAN || t == MAPPATTERN_SHOAL || (t == MAPPATTERN_UNKNOWN && find_enemy_)) return false;            // 海/河：不能走
     if (my_map[x][y] >= 100 && my_map[x][y] < 300) return false;   // 建筑/资源占格
     return true;
 }
@@ -1673,8 +1674,11 @@ static bool choose_rally_point(){
     }
     if (len < 0.001) return false;
 
-    int nx = safe(enemy_x + int(dx / len * RALLY_BACKOFF + (dx >= 0 ? 0.5 : -0.5)));
-    int ny = safe(enemy_y + int(dy / len * RALLY_BACKOFF + (dy >= 0 ? 0.5 : -0.5)));
+    // 还没开打 -> 先站"待命线"（进攻线再往我方退 RALLY_STAGE_EXTRA 格，更安全）；
+    // 一旦开打（assault_started）-> 集结点切回正常进攻线 RALLY_BACKOFF。
+    const int backoff = RALLY_BACKOFF + (assault_started ? 0 : RALLY_STAGE_EXTRA);
+    int nx = safe(enemy_x + int(dx / len * backoff + (dx >= 0 ? 0.5 : -0.5)));
+    int ny = safe(enemy_y + int(dy / len * backoff + (dy >= 0 ? 0.5 : -0.5)));
     // 集结点是全军要站的地方：只要求"这格本身能站"（2×2，不是水/建筑/资源），
     // 不再查 5×5——5×5 的宽松度留给后面给每个兵分落点（positions_around）用。
     int rx, ry;
@@ -1682,7 +1686,9 @@ static bool choose_rally_point(){
     rally_x = rx;
     rally_y = ry;
     attack_log(LOG_RALLY, "集结点确定: " + QString::number(rally_x) + "," + QString::number(rally_y) +
-               "（敌营往我方市镇中心退 " + QString::number(RALLY_BACKOFF) + " 格）");
+               (assault_started ? "（进攻线：敌营往我方市镇中心退 "
+                                : "（待命线：敌营往我方市镇中心退 ") +
+               QString::number(backoff) + " 格）");
     return true;
 }
 
@@ -2166,7 +2172,14 @@ static bool gather_open_loop(){
     if (near_count >= required){
         assault_started = true;
         last_pct = -1;
-        attack_log(LOG_READY, "集结完成，转入开环推进/统一进攻");
+        // 待命线 -> 进攻线：按 RALLY_BACKOFF 重算一次集结点，全队从这里开始往前压。
+        rally_x = -1; rally_y = -1;
+        if (choose_rally_point()){
+            rally_advance_frame = -1;
+            attack_log(LOG_READY, "集结完成：集结点切到进攻线，转入开环推进/统一进攻");
+        }else{
+            attack_log(LOG_READY, "集结完成，转入开环推进/统一进攻");
+        }
         return true;
     }
     return false;
@@ -2792,7 +2805,6 @@ static bool priest_survive_step(tagArmy* priest){
 // 地图中心这一站是否已经走完；走完就直奔敌方角落。
 static bool scout_center_done = false;
 
-int find_enemy_ = 0;
 // 敌方的武器场（攻城武器厂）：本局胜利条件就是"用祭司把它转化过来"（见 MainWidget::isWin），
 // 所以它是全队的最终目标。返回 SN（同时带出左上角坐标），没有就返回 -1。
 static int enemy_siege_yard(int* out_x = nullptr, int* out_y = nullptr){
