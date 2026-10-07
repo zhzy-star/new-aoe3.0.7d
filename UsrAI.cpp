@@ -45,9 +45,9 @@ static const int RALLY_BACKOFF = 30;      // 集结点：敌营往我方市镇�
 static const int RETREAT_STEP = 10;       // 没集结好又挨打时，一次往后撤多少格
 static const int RALLY_ADVANCE_STEP = 1;  // 清掉一波兵线后，集结点往敌营方向挪几格
 static const int RALLY_STOP_DIST = 6;     // 集结点最多压到离敌营这么近，再近就直接打营
-static const int LINE_CLEAR_MS = 4000;    // 连续这么久不接敌，才算这条兵线清空了
-static const int RALLY_ADVANCE_MS = 3000; // 清空之后，每这么久把集结点往前挪一步
-static const int RALLY_WAIT_MS = 60000;   // 集结最多等这么久，再等不出来就按现状推进（防卡死）
+static const int LINE_CLEAR_MS = 3000;    // 连续这么久不接敌，才算这条兵线清空了
+static const int RALLY_ADVANCE_MS = 1000; // 清空之后，每这么久把集结点往前挪一步
+static const int RALLY_WAIT_MS = 5000;   // 集结最多等这么久，再等不出来就按现状推进（防卡死）
 static const double BAIT_SIGHT_R = 22.0;  // 队长这个范围内看到敌兵 = "来兵了"，立刻后撤
 static const double PROBE_ARRIVE_R = 4.0; // 探针走到离目标这么近，就算"摸到武器场了"
 static bool probe_line_clear = false;     // 探针一路摸到武器场、全程没遇到兵线 -> 兵线清空
@@ -136,8 +136,26 @@ void mmap(){
             }
         } // 建筑有占地面积，而遍历只能遍历到左上角
     }
+    // 资源要按"占地"标记，不能只标左上角一格：引擎里不同资源占的格数不一样
+    // （bush 1 格；树/石/金/鱼 2×2，见 Animal::setAttribute 里 ANIMAL_FOREST 的
+    // BlockSizeLen=SIZELEN_SMALL 和 StaticRes::setAttribute）。AI 拿到的 tagResource
+    // 没有 BlockSizeLen，而且单树和森林都报成 RESOURCE_TREE，所以按类型保守取：
+    // 树/石/金/鱼按 2×2 标，其余（bush、会动的鹿/象/狮）按 1 标——宁可多绕开一格，
+    // 也别让落点踩进森林/矿脉里（那样引擎过不去，集结时就会卡住）。
     for (tagResource& resource: info.resources){
-        my_map[resource.BlockDR][resource.BlockUR] = 200;
+        int k = 1;
+        switch (resource.Type){
+        case RESOURCE_TREE: case RESOURCE_STONE:
+        case RESOURCE_GOLD: case RESOURCE_FISH:
+            k = 2; break;
+        default:
+            k = 1; break;
+        }
+        for (int i = 0; i < k; i++){
+            for (int j = 0; j < k; j++){
+                my_map[safe(resource.BlockDR + i)][safe(resource.BlockUR + j)] = 200;
+            }
+        }
     }
     for (tagFarmer& farmer: info.farmers){
         my_map[farmer.BlockDR][farmer.BlockUR] = 300;
@@ -1031,13 +1049,14 @@ static void trail_push(int x, int y){
     if ((int)march_trail.size() > 64) march_trail.erase(march_trail.begin());
 }
 
-// 这一格离建筑够不够远：自己的建筑看 my_map（100~199 是建筑格），看得见的敌方建筑
-// 按占地格数外扩 margin 格。建筑是军队卡位的主要来源，落脚点宁可退开两格也别贴墙角。
-static bool far_from_building(int x, int y, int margin){
+// 这一格离障碍（建筑 + 资源）够不够远：自己的建筑/资源看 my_map（100~199 建筑、
+// 200~299 资源），看得见的敌方建筑按占地格数外扩 margin 格。建筑和资源都是军队卡位
+// 的主要来源，落脚点宁可退开两格，也别贴墙角、更别贴着树林/矿脉边。
+static bool far_from_obstacle(int x, int y, int margin){
     for (int dx = -margin; dx <= margin; dx++){
         for (int dy = -margin; dy <= margin; dy++){
             int tx = safe(x + dx), ty = safe(y + dy);
-            if (my_map[tx][ty] >= 100 && my_map[tx][ty] < 200) return false;
+            if (my_map[tx][ty] >= 100 && my_map[tx][ty] < 300) return false;   // 建筑/资源
         }
     }
     for (const tagBuilding& b : info.enemy_buildings){
@@ -1049,11 +1068,11 @@ static bool far_from_building(int x, int y, int margin){
     return true;
 }
 
-// 军队能不能站这一格：不是水、不是建筑/资源（can_pass），并且离建筑至少 margin 格
+// 军队能不能站这一格：不是水、不是建筑/资源（can_pass），并且离建筑/资源至少 margin 格
 static bool army_can_stand(int x, int y, int margin = 2){
     if (x < 0 || y < 0 || x >= 100 || y >= 100) return false;
     if (!can_pass(x, y)) return false;
-    return far_from_building(x, y, margin);
+    return far_from_obstacle(x, y, margin);
 }
 
 // 在 (x, y) 附近找军队能落脚的地方：先找"己方站过、验证能走"的格子，再找地形允许
@@ -1086,7 +1105,7 @@ static bool find_standable(int x, int y, int& out_x, int& out_y, int margin = 2,
 // 队形半径（格）：战斗单位大多聚到锚点这么近，才算人齐了。
 static const double COHESION_R = 20.0;
 static const double COHESION_RATIO = 0.6;      // 至少这么多人靠拢才算齐
-static const int REGROUP_WAIT_MS = 8000;      // 收拢最长等这么久（有人卡死时的兜底）
+static const int REGROUP_WAIT_MS = 4000;      // 收拢最长等这么久（有人卡死时的兜底）
 static int regroup_cmd_frame = -100000;        // 收拢/跟队下令的节流
 static int regroup_begin_frame = -1;           // 这一轮"没齐"是从哪一帧开始的
 static bool regroup_giveup = false;            // 等太久就按现状推进，直到真的聚齐再恢复
@@ -1103,7 +1122,7 @@ static vector<Point> positions_around(int cx, int cy, int max_r = 2, int margin 
                 if (abs(dx) != radius && abs(dy) != radius) continue;
                 int x = safe(cx + dx), y = safe(cy + dy);
                 if (!can_pass(x, y)) continue;                       // 水/建筑/资源直接不要
-                if (!far_from_building(x, y, margin)){
+                if (!far_from_obstacle(x, y, margin)){
                     fallback.push_back(Point(x, y));
                     continue;
                 }
@@ -1525,6 +1544,83 @@ static vector<Point> rally_positions(){
 }
 
 // 进攻前的集结状态机。返回 true 才允许后续 attack() 推进和接战。
+// 集结期间"卡住就换点"：只要一个兵还没走到它自己的落点，且连续 GATHER_STAY_LIMIT 帧
+// Block 坐标一点没动，就判定它卡住了（被建筑/河/树/拥堵挡住），换一个候选落点再试，
+// 而不是对同一个点反复重发命令干等。思路沿用 find_enemy / march_step 那套"原地不动够久就换点"。
+// positions 来自 rally_positions()，水/建筑/资源都筛过了，换过去仍然合法。
+static const int GATHER_STAY_LIMIT = 60;       // 连续这么多帧 Block 坐标没动 = 卡住
+struct GatherStay {
+    int    bx = -100000, by = -100000;         // 上一次 Block 坐标
+    double dx = -1e9, dy = -1e9;               // 上一次细节坐标（只用于打 debug 文本）
+    int    stay = 0;                           // 连续 Block 坐标没变的帧数
+    int    step = 0;                           // 已经换到第几个候选落点
+};
+static unordered_map<int, GatherStay> gather_stay;
+
+// ===== 卡住诊断（全军扫描）=====
+// 上面那套只在"集结换点"这支里报；但军队卡住时未必是集结在驱动它（也可能是跟队
+// follow_leader / 推进 march_step）。这里独立再扫一遍全军：谁连续 GATHER_STAY_LIMIT
+// 帧 Block 坐标没变，就报一条 DebugText，把"卡在哪一格、什么状态、引擎给的目的小坐标"
+// 一起打出来。用单独的计数表，不和 gather_target_slot 抢同一个 stay。
+static unordered_map<int, GatherStay> stuck_scan;
+static void scan_stuck_armies(){
+    for (tagArmy& army : info.armies){
+        if (army.Blood <= 0) continue;
+        GatherStay& st = stuck_scan[army.SN];
+        if (army.BlockDR == st.bx && army.BlockUR == st.by){
+            st.stay++;
+        }else{
+            st.stay = 0;
+            st.bx = army.BlockDR; st.by = army.BlockUR;
+        }
+        st.dx = army.DR; st.dy = army.UR;
+        if (st.stay == GATHER_STAY_LIMIT){      // 刚卡够 60 帧那一帧报一次，不刷屏
+            ai.DebugText(QString("[进攻] 卡住: SN=") + QString::number(army.SN) +
+                         "（" + soldier_name(army.Sort) + "） 卡在 " +
+                         QString::number(army.BlockDR) + "," + QString::number(army.BlockUR) +
+                         " 状态=" + QString::number(army.NowState) +
+                         " 细节 " + QString::number(army.DR, 'f', 1) + "," +
+                         QString::number(army.UR, 'f', 1) +
+                         " 目的坐标 " + QString::number(army.DR0, 'f', 1) + "," +
+                         QString::number(army.UR0, 'f', 1) +
+                         " 兵力=" + QString::number(army.Blood) + "/" + QString::number(army.MaxBlood));
+        }
+    }
+}
+
+// 这个单位本帧该去的落点下标：没卡住就是 home；卡住就往后错 step 个候选点。
+// 卡住只看 Block 坐标：被卡住的兵一般还挂在 WALK 状态、原地小幅抖，细节坐标会来回变，
+// 拿细节坐标去判反而会漏掉"挤不进去"的那种。
+static int gather_target_slot(tagArmy& army, int home, const vector<Point>& positions, bool& stuck){
+    stuck = false;
+    const int n = (int)positions.size();
+    if (n <= 0 || home < 0 || home >= n) return home;
+    GatherStay& st = gather_stay[army.SN];
+    // 已经站在自己的落点上：站着不动是正常的，不算卡住
+    if (find_distance(army.BlockDR, army.BlockUR, positions[home].x, positions[home].y) <= 2.5){
+        st.stay = 0; st.step = 0;
+        st.bx = army.BlockDR; st.by = army.BlockUR;
+        st.dx = army.DR; st.dy = army.UR;
+        return home;
+    }
+    if (army.BlockDR == st.bx && army.BlockUR == st.by){
+        st.stay++;
+    }else{
+        st.stay = 0;
+        st.bx = army.BlockDR; st.by = army.BlockUR;
+    }
+    st.dx = army.DR; st.dy = army.UR;
+    if (st.stay >= GATHER_STAY_LIMIT){        // 卡够了：换下一个候选落点、重新计时
+        if (n > 1){
+            st.step++;
+            if (st.step >= n) st.step = 0;
+        }
+        st.stay = 0;
+        stuck = true;
+    }
+    return (home + st.step) % n;
+}
+
 static bool gather_army(){
     if (assault_started) return true;
     if (!stock_advance) return false;
@@ -1567,20 +1663,50 @@ static bool gather_army(){
         if (army.Blood <= 0) continue;
         if (army.Sort != AT_PRIEST && army.NowState != HUMAN_STATE_IDLE) moving_count++;
         if (army.Sort == AT_PRIEST){
-            if ((army.NowState == HUMAN_STATE_IDLE || reorder) &&
-                find_distance(army.BlockDR, army.BlockUR,
-                              positions[priest_slot].x, positions[priest_slot].y) > 2.5){
-                ai.HumanMove(army.SN, (positions[priest_slot].x + 0.5) * BLOCKSIDELENGTH,
-                             (positions[priest_slot].y + 0.5) * BLOCKSIDELENGTH);
+            bool stuck = false;
+            const int use = gather_target_slot(army, priest_slot, positions, stuck);
+            const Point& p = positions[use];
+            if (stuck){
+                const Point& old = positions[priest_slot];
+                ai.DebugText(QString("[进攻] 集结卡住换点: SN=") + QString::number(army.SN) +
+                             "（祭司） 卡在 " + QString::number(army.BlockDR) + "," +
+                             QString::number(army.BlockUR) + " 状态=" + QString::number(army.NowState) +
+                             " 细节 " + QString::number(army.DR, 'f', 1) + "," +
+                             QString::number(army.UR, 'f', 1) + " 原落点 " +
+                             QString::number(old.x) + "," + QString::number(old.y) + " -> " +
+                             QString::number(p.x) + "," + QString::number(p.y));
+            }
+            // 卡住时无视 NowState（卡住的兵本来就是 WALK），直接重新下令换点
+            if (stuck ||
+                ((army.NowState == HUMAN_STATE_IDLE || reorder) &&
+                 find_distance(army.BlockDR, army.BlockUR, p.x, p.y) > 2.5)){
+                ai.HumanMove(army.SN, (p.x + 0.5) * BLOCKSIDELENGTH,
+                             (p.y + 0.5) * BLOCKSIDELENGTH);
             }
             if (find_distance(army.BlockDR, army.BlockUR, rally_x, rally_y) <= 5.0) near_count++;
             continue;
         }
         if (slot_index == priest_slot) slot_index++;
         if (slot_index >= (int)positions.size()) slot_index = (int)positions.size() - 1;
-        const Point& rally_position = positions[slot_index++];
-        if ((army.NowState == HUMAN_STATE_IDLE || reorder) &&
-            find_distance(army.BlockDR, army.BlockUR, rally_position.x, rally_position.y) > 2.5){
+        const int home = slot_index++;
+        bool stuck = false;
+        const int use = gather_target_slot(army, home, positions, stuck);
+        const Point& rally_position = positions[use];
+        if (stuck){
+            const Point& old = positions[home];
+            ai.DebugText(QString("[进攻] 集结卡住换点: SN=") + QString::number(army.SN) +
+                         "（" + soldier_name(army.Sort) + "） 卡在 " +
+                         QString::number(army.BlockDR) + "," + QString::number(army.BlockUR) +
+                         " 状态=" + QString::number(army.NowState) +
+                         " 细节 " + QString::number(army.DR, 'f', 1) + "," +
+                         QString::number(army.UR, 'f', 1) + " 原落点 " +
+                         QString::number(old.x) + "," + QString::number(old.y) + " -> " +
+                         QString::number(rally_position.x) + "," + QString::number(rally_position.y));
+        }
+        // 卡住时无视 NowState（卡住的兵本来就是 WALK），直接重新下令换点
+        if (stuck ||
+            ((army.NowState == HUMAN_STATE_IDLE || reorder) &&
+             find_distance(army.BlockDR, army.BlockUR, rally_position.x, rally_position.y) > 2.5)){
             ai.HumanMove(army.SN, (rally_position.x + 0.5) * BLOCKSIDELENGTH,
                          (rally_position.y + 0.5) * BLOCKSIDELENGTH);
         }
@@ -2121,6 +2247,108 @@ void priest_guard(){
     }
     if (heal_target != -1) ai.HumanAction(priest->SN, heal_target);
 }
+
+// ===== 祭司自保：挨打 / 兵线贴脸就回撤 =====
+// attack() 里祭司原本只会"吊在队长身后"，被兵线贴上也不退（它被排除在全队后撤之外，
+// 后撤的门槛又是按队长离敌人多远算的）。这里补一条最高优先级：
+// 只要祭司在挨打（有敌人瞄着他 / 血量在掉）或敌人贴到 PRIEST_FLEE_R 格内，就立刻
+// 往回撤到集结点（集结点不够远就朝远离敌人的方向退远一点），而且不看它当前状态——
+// 转化中、治疗中、走路中照样打断。
+static const double PRIEST_FLEE_R = 8.0;         // 敌人进到祭司这个范围就算危险
+static const int PRIEST_FLEE_HOLD_MS = 2500;     // 撤开后再消停这么久，免得马上又凑回队长身边
+static const int PRIEST_FLEE_REDO_FRAMES = 8;    // 危险中最多这么久重下一次后撤命令
+static bool priest_fleeing = false;              // 本帧祭司是不是在撤（撤的时候不许转化/治疗）
+static int  priest_last_blood = -1;              // 上一帧血量，用来判"正在挨打"
+static int  priest_flee_cmd_frame = -100000;     // 上一次下后撤命令的帧
+static int  priest_hold_until_frame = -100000;   // 撤开之后保持到这一帧，别立刻回头
+
+// 最近敌人的方位；没敌人返回 false（此时用我方市镇中心当"后方"）。
+static bool nearest_enemy_xy(int from_x, int from_y, int& ex, int& ey, double& ed){
+    ex = -1; ey = -1; ed = 1e18;
+    for (const tagArmy& enemy : info.enemy_armies){
+        if (enemy.Blood <= 0) continue;
+        double d = find_distance(from_x, from_y, enemy.BlockDR, enemy.BlockUR);
+        if (d < ed){ ed = d; ex = enemy.BlockDR; ey = enemy.BlockUR; }
+    }
+    return (ex >= 0);
+}
+
+// 祭司是不是处在危险里：有敌人正瞄着他、敌人贴得太近，或者血量在掉。
+static bool priest_in_danger(const tagArmy* priest){
+    if (priest == nullptr || priest->Blood <= 0) return false;
+    for (const tagArmy& enemy : info.enemy_armies){
+        if (enemy.Blood <= 0) continue;
+        if (enemy.WorkObjectSN == priest->SN) return true;      // 正在打祭司
+        if (find_distance(priest->BlockDR, priest->BlockUR,
+                          enemy.BlockDR, enemy.BlockUR) <= PRIEST_FLEE_R) return true;
+    }
+    return (priest_last_blood >= 0 && priest->Blood < priest_last_blood);   // 上一帧到现在在掉血
+}
+
+// 给祭司找一个后撤落脚点：优先集结点（只要它离最近敌人比祭司现在更远）；
+// 集结点没有 / 不够远，就朝"远离最近敌人、偏向我方市镇中心"的方向退 STEP 格。
+// 不管走哪条，落脚点都必须按地图校验过（海洋、建筑、资源都不能站）——集结点是当初
+// 选出来时合法的，但地图会变（我方又盖了房、敌建筑刚进视野），所以这里重新过一遍。
+static bool priest_flee_target(const tagArmy* priest, int& out_x, int& out_y){
+    if (priest == nullptr) return false;
+    int ex = -1, ey = -1; double ed = 1e18;
+    const bool has_foe = nearest_enemy_xy(priest->BlockDR, priest->BlockUR, ex, ey, ed);
+    // ① 集结点：离敌人比现在更远 + 现在还站得住（find_standable 会顺手就近挪到合法格）
+    if (rally_x >= 0 && rally_y >= 0){
+        if (!has_foe || find_distance(rally_x, rally_y, ex, ey) > ed){
+            int sx, sy;
+            if (find_standable(rally_x, rally_y, sx, sy, 2, 4)){
+                out_x = sx; out_y = sy;
+                return true;
+            }
+        }
+    }
+    // ② 兜底：朝远离敌人 / 靠市中心的方向退，落脚点同样要过地图校验；找不到就作罢
+    double dx, dy;
+    if (has_foe){ dx = double(priest->BlockDR - ex); dy = double(priest->BlockUR - ey); }
+    else        { dx = double(center_x - priest->BlockDR); dy = double(center_y - priest->BlockUR); }
+    double len = sqrt(dx * dx + dy * dy);
+    if (len < 0.001){ dx = 1.0; dy = 0.0; len = 1.0; }
+    const int STEP = 10;
+    int tx = safe(priest->BlockDR + int(dx / len * STEP + (dx >= 0 ? 0.5 : -0.5)));
+    int ty = safe(priest->BlockUR + int(dy / len * STEP + (dy >= 0 ? 0.5 : -0.5)));
+    int sx, sy;
+    if (!find_standable(tx, ty, sx, sy, 2, 10)) return false;   // 附近实在没地方站
+    out_x = sx; out_y = sy;
+    return true;
+}
+
+// 祭司每帧的自保判断。返回 true 表示"本帧祭司在撤，后面的转化/治疗/跟队都别插手"。
+// 注意：这里不看 priest->NowState——转化中/治疗中/走路中，遇险一律打断、重新下令。
+static bool priest_survive_step(tagArmy* priest){
+    if (priest == nullptr || priest->Blood <= 0){
+        priest_last_blood = -1;
+        priest_flee_cmd_frame = -100000;
+        priest_hold_until_frame = -100000;
+        return false;
+    }
+    const bool danger = priest_in_danger(priest);
+    priest_last_blood = priest->Blood;
+    if (danger){                                   // 危险没解除就不断续期，别马上回头
+        const int hold_frames = PRIEST_FLEE_HOLD_MS / (TimePerFrame > 0 ? TimePerFrame : 1);
+        priest_hold_until_frame = info.GameFrame + (hold_frames > 0 ? hold_frames : 1);
+    }
+    const bool holding = (info.GameFrame < priest_hold_until_frame);
+    if (!danger && !holding) return false;
+
+    if (danger && info.GameFrame - priest_flee_cmd_frame >= PRIEST_FLEE_REDO_FRAMES){
+        int tx = -1, ty = -1;
+        if (priest_flee_target(priest, tx, ty) && tx >= 0 && ty >= 0 &&
+            find_distance(priest->BlockDR, priest->BlockUR, tx, ty) > 1.5){
+            ai.HumanMove(priest->SN, (tx + 0.5) * BLOCKSIDELENGTH,
+                         (ty + 0.5) * BLOCKSIDELENGTH);
+            priest_flee_cmd_frame = info.GameFrame;
+            attack_log(LOG_RETREAT, "祭司遇险回撤: " + QString::number(tx) + "," + QString::number(ty));
+        }
+    }
+    return true;    // 撤 / 缓冲期内：本帧不让祭司转化、治疗、跟队
+}
+
 // ===== 探路 =====
 // scout_dd_x / scout_dd_y（本轮最终目标）定义在文件开头，供探针和推进共用。
 // 地图中心这一站是否已经走完；走完就直奔敌方角落。
@@ -2152,7 +2380,7 @@ static int enemy_siege_yard(int* out_x = nullptr, int* out_y = nullptr){
 static const int TANK_PER_TOWER   = 3;      // 每座威胁武器场的箭塔派几个近战去扛
 static const double TANK_MIN_HP   = 0.5;    // 血量比例低于这个就不派新兵去顶了
 static const double TANK_RETREAT_HP = 0.4;  // 已经在扛的掉到这个比例就撤下来换人
-static const int PRIEST_WAIT_TOWER_MS = 20000;   // 祭司等近战扛塔最多等这么久（防卡死）
+static const int PRIEST_WAIT_TOWER_MS = 6000;   // 祭司等近战扛塔最多等这么久（防卡死）
 static int priest_wait_tower_frame = -1;         // 祭司压着不转化、等近战扛塔的起始帧
 
 // 能打到武器场的敌箭塔（塔中心离武器场在射程 + 余量以内），写进 out。
@@ -2276,28 +2504,62 @@ static bool tank_enemy_towers_for_priest(tagArmy* priest){
     return yard_towers_covered(priest, yard_x, yard_y);
 }
 
-// 首次探到敌情就锁定本轮目标（优先建筑，其次部队）。锁定后不再因视野刷新改向，
+// 本轮锁定目标的优先级：0=没锁，1=部队，2=建筑，3=武器场。数值大的优先——
+// 武器场 > 建筑 > 部队；高优先级出现时可以顶掉低优先级的锁定，同级/更低不改。
+static int scout_lock_tier = 0;
+
+// 首次探到敌情就锁定本轮目标（武器场 > 建筑 > 部队）。锁定后不再因视野刷新改向，
 // 由 find_enemy 的走位和 attack() 的队形推进共用这一套目标。
 static void scout_lock(const tagArmy& army){
     // ① 敌方的武器场优先级最高：一旦看到就锁成最终 aim，之后不再改（胜利条件就是它）
     int yard_x = -1, yard_y = -1;
     if (enemy_siege_yard(&yard_x, &yard_y) >= 0){
-        if (scout_dd_x != yard_x || scout_dd_y != yard_y){
+        if (scout_lock_tier < 3 || scout_dd_x != yard_x || scout_dd_y != yard_y){
             scout_dd_x = yard_x; scout_dd_y = yard_y;
+            scout_lock_tier = 3;
             attack_log(LOG_LOCK, "锁定敌方武器场（最终目标，之后不再改）: " +
                        QString::number(scout_dd_x) + "," + QString::number(scout_dd_y));
         }
         find_enemy_ = 1;
         return;
     }
-    if (scout_dd_x >= 0) return;
-    double best = -1;
-    for (const tagBuilding& b : info.enemy_buildings){
-        double d = find_distance(army.BlockDR, army.BlockUR, b.BlockDR, b.BlockUR);
-        if (best < 0 || d < best){ best = d; scout_dd_x = b.BlockDR; scout_dd_y = b.BlockUR; }
+
+    // ② 建筑优先于部队：已经锁了建筑/武器场就不再往下找（部队锁可以被建筑顶掉）
+    if (scout_lock_tier >= 2) return;
+
+    // ③ 敌方建筑（箭塔/兵营/…）：锁离队长最近的那座
+    {
+        double best = -1;
+        int bx = -1, by = -1;
+        for (const tagBuilding& b : info.enemy_buildings){
+            double d = find_distance(army.BlockDR, army.BlockUR, b.BlockDR, b.BlockUR);
+            if (best < 0 || d < best){ best = d; bx = b.BlockDR; by = b.BlockUR; }
+        }
+        if (bx >= 0){
+            scout_dd_x = bx; scout_dd_y = by;
+            scout_lock_tier = 2;
+            attack_log(LOG_LOCK, "锁定本轮进攻目标(建筑): " + QString::number(scout_dd_x) + "," +
+                       QString::number(scout_dd_y));
+            find_enemy_ = 1;
+            return;
+        }
     }
-    if (scout_dd_x >= 0){
-        attack_log(LOG_LOCK, "锁定本轮进攻目标: " + QString::number(scout_dd_x) + "," +
+
+    // ④ 视野里连敌建筑都没有（只有野战部队）才退而求其次：锁最近的敌方部队。
+    //    部队会动，所以只要还没升到建筑，就跟着它刷新落点；等看到建筑再升级成建筑。
+    {
+        double best = -1;
+        int ax = -1, ay = -1;
+        for (const tagArmy& e : info.enemy_armies){
+            if (e.Blood <= 0) continue;
+            double d = find_distance(army.BlockDR, army.BlockUR, e.BlockDR, e.BlockUR);
+            if (best < 0 || d < best){ best = d; ax = e.BlockDR; ay = e.BlockUR; }
+        }
+        if (ax < 0) return;                                       // 视野里什么敌情都没有
+        if (scout_lock_tier >= 1 && scout_dd_x == ax && scout_dd_y == ay) return;   // 没变化
+        scout_dd_x = ax; scout_dd_y = ay;
+        scout_lock_tier = 1;
+        attack_log(LOG_LOCK, "锁定本轮进攻目标(部队): " + QString::number(scout_dd_x) + "," +
                    QString::number(scout_dd_y));
         find_enemy_ = 1;
     }
@@ -2563,7 +2825,7 @@ void defend(){
 static int explore_index = 0;          // 当前巡逻点下标
 static double explore_last_x = -1;     // 上一次下发的目标点
 static double explore_last_y = -1;
-static const double EXPLORE_RADIUS = 10.0;   // 9 个大格
+static const double EXPLORE_RADIUS = 12.0;   // 9 个大格
 // 8 个方向的单位向量（含对角）
 static const double DIR8[8][2] = {
     { 1,  0}, { 1,  1}, { 0,  1}, {-1,  1},
@@ -2690,153 +2952,57 @@ static double visit_stuck_y = -1;
 static int visit_stuck_cnt = 0;
 void explore(){
     // 1. 找祭司
-    tagArmy* flamen = nullptr;
-    for (tagArmy& army : info.armies){
-        if (army.Sort == AT_PRIEST){
-            flamen = &army;
-            priest_SN = army.SN;
-            break;
-        }
-    }
-    if (flamen == nullptr) return;   // 还没祭司，直接返回
+       tagArmy* flamen = nullptr;
+       for (tagArmy& army : info.armies){
+           if (army.Sort == AT_PRIEST){
+               flamen = &army;
+               priest_SN = army.SN;
+               break;
+           }
+       }
+       if (flamen == nullptr) return;   // 还没祭司，直接返回
 
-    double tx = -1, ty = -1;
+       // 2. 当前巡逻点
+       double tx, ty;
+       get_explore_point(explore_index, tx, ty);
 
-    // 开局：先绕市镇中心半径 EXPLORE_RADIUS 的 4 个点（东南西北）各走一趟开视野，
-    // 4 个点都走完（explore_corner_done）之后，才进入下面的资源遍历
-    if (!explore_corner_done){
-        get_corner_point(explore_corner_index, tx, ty);
-        explore_adjust_point(tx, ty);   // 目标点压在资源/水上就挪到旁边能站的格
-        // 卡死检测：连着十几帧没挪窝（点在河对岸/被围住）就跳过这个点
-        if (fabs(flamen->BlockDR - corner_stuck_x) < 0.5 && fabs(flamen->BlockUR - corner_stuck_y) < 0.5){
-            corner_stuck_cnt++;
-        }else{
-            corner_stuck_cnt = 0;
-            corner_stuck_x = flamen->BlockDR;
-            corner_stuck_y = flamen->BlockUR;
-        }
-        bool reached = find_distance(flamen->BlockDR, flamen->BlockUR, tx, ty) <= 3;
-        if (reached || corner_stuck_cnt >= 12){
-            corner_stuck_cnt = 0;
-            explore_corner_index++;
-            if (explore_corner_index >= 4){        // 4 个点走完 -> 本帧收尾，下一帧开始遍历资源
-                explore_corner_done = true;
-                explore_last_x = -1;               // 换阶段，强制下面重新下发
-                explore_last_y = -1;
-            }else{
-                get_corner_point(explore_corner_index, tx, ty);
-                explore_adjust_point(tx, ty);
-            }
-        }
-        clamp_explore_point(tx, ty);               // 硬性范围：不许离开市镇中心半径 16
-        if (!explore_corner_done){
-            // 走 4 个点这个阶段只做这一件事，做完就返回
-            if (fabs(tx - explore_last_x) < 0.01 && fabs(ty - explore_last_y) < 0.01){
-                if (flamen->NowState == HUMAN_STATE_IDLE){
-                    ai.HumanMove(flamen->SN, tx * 35.5, ty * 35.5);
-                }
-                return;
-            }
-            ai.DebugText("祭司探路：绕市中心走到 " + QString::number(int(tx)) + "," + QString::number(int(ty)));
-            ai.HumanMove(flamen->SN, tx * 35.5, ty * 35.5);
-            explore_last_x = tx;
-            explore_last_y = ty;
-            return;
-        }
-    }
+       // 当前点不可用 -> 顺时针换方向，最多试 8 次
+       int tries = 0;
+       while (((*info.theMap)[int(tx)][int(ty)].type != MAPPATTERN_GRASS || my_map[(int)tx][(int)ty] != 0) && tries < 8){
+           explore_index = (explore_index + 1) % 8;
+           get_explore_point(explore_index, tx, ty);
+           tries++;
+       }
 
-    // 2. 挑一个还没走访过的资源（一轮走完就清空记录重来，这一轮新探到的资源会被带上）
-    int in_range_cnt = 0;                                  // 圈内可见资源数（只在这些里面轮）
-    for (tagResource& resource : info.resources){
-        if (in_explore_range(resource.BlockDR, resource.BlockUR)) in_range_cnt++;
-    }
-    if ((int)visit_done.size() >= in_range_cnt){
-        visit_done.clear();
-        visit_target_sn = -1;
-    }
-    tagResource* target = nullptr;
-    for (tagResource& resource : info.resources){
-        if (resource.SN == visit_target_sn && in_explore_range(resource.BlockDR, resource.BlockUR)){
-            target = &resource;
-            break;
-        }
-    }
-    if (target == nullptr){
-        double best = -1;
-        for (tagResource& resource : info.resources){
-            if (visit_done.count(resource.SN)) continue;
-            if (!in_explore_range(resource.BlockDR, resource.BlockUR)) continue;   // 超出半径 16 的资源不去
-            double d = find_distance(flamen->BlockDR, flamen->BlockUR, resource.BlockDR, resource.BlockUR);
-            if (best < 0 || d < best){
-                best = d;
-                target = &resource;
-            }
-        }
-        if (target != nullptr){
-            visit_target_sn = target->SN;
-            explore_last_x = -1;      // 换目标了，强制重新下发
-            explore_last_y = -1;
-        }
-    }
+       // 8 个方向都不可用 -> 回中心
+       if (tries >= 8){
+           tx = center_x;
+           ty = center_y;
+       }
 
-    if (target != nullptr){
-        // 2.1 走访资源：走到就记下来，下一帧自动挑下一个
-        tx = target->BlockDR;
-        ty = target->BlockUR;
-        if (fabs(flamen->BlockDR - visit_stuck_x) < 0.5 && fabs(flamen->BlockUR - visit_stuck_y) < 0.5){
-            visit_stuck_cnt++;
-        }else{
-            visit_stuck_cnt = 0;
-            visit_stuck_x = flamen->BlockDR;
-            visit_stuck_y = flamen->BlockUR;
-        }
-        if (visit_stuck_cnt >= 12){       // 连着十几帧没挪窝（资源在海对面/被围住）-> 当作走到过，换下一个
-            visit_done.insert(visit_target_sn);
-            visit_target_sn = -1;
-            visit_stuck_cnt = 0;
-            return;
-        }
-        if (find_distance(flamen->BlockDR, flamen->BlockUR, tx, ty) <= 3){
-            visit_done.insert(target->SN);
-            visit_target_sn = -1;
-            visit_stuck_cnt = 0;
-            return;
-        }
-    }else{
-        // 2.2 没有可走访的资源 -> 原来的 8 方向巡逻
-        get_explore_point(explore_index, tx, ty);
-        int tries = 0;
-        while (((*info.theMap)[int(tx)][int(ty)].type != MAPPATTERN_GRASS || my_map[(int)tx][(int)ty] != 0) && tries < 8){
-            explore_index = (explore_index + 1) % 8;
-            get_explore_point(explore_index, tx, ty);
-            tries++;
-        }
-        if (tries >= 8){                  // 8 个方向都不可用 -> 回中心
-            tx = center_x;
-            ty = center_y;
-        }
-        if (find_distance(flamen->BlockDR, flamen->BlockUR, tx, ty) <= 3){
-            explore_index = (explore_index + 1) % 8;   // 到达 -> 切换到下一个巡逻点
-            get_explore_point(explore_index, tx, ty);
-        }
-    }
+       // 3. 判断是否到达当前点（用格子坐标算距离）
+       double dist = find_distance(flamen->BlockDR, flamen->BlockUR, tx, ty);
+       if (dist <= 3){
+           // 到达 -> 切换到下一个巡逻点
+           explore_index = (explore_index + 1) % 8;
+           get_explore_point(explore_index, tx, ty);
+       }
 
-    // 硬性范围：不管走资源还是巡逻，目标点一律拉回以市镇中心为圆心、半径 EXPLORE_MAX_R 的圈内
-    clamp_explore_point(tx, ty);
+       // 4. 如果目标点和上次下发的一样，且祭司正在走，就不用重复下令
+       if (fabs(tx - explore_last_x) < 0.01 && fabs(ty - explore_last_y) < 0.01){
+           // 目标没变，但祭司可能已经停了（被打断等），补一次指令
+           if (flamen->NowState == HUMAN_STATE_IDLE){
+               ai.HumanMove(flamen->SN, tx* 35.5, ty* 35.5);
+           }
+           return;
+       }
 
-    // 3. 目标点和上次一样，但祭司可能已经停了（被打断等）-> 补一次指令
-    if (fabs(tx - explore_last_x) < 0.01 && fabs(ty - explore_last_y) < 0.01){
-        if (flamen->NowState == HUMAN_STATE_IDLE){
-            ai.HumanMove(flamen->SN, tx* 35.5, ty* 35.5);
-        }
-        return;
-    }
+       // 5. 下发新目标
+       ai.DebugText("祭司大人要走到 " + QString::number(tx) + "," + QString::number(ty));
+       ai.HumanMove(flamen->SN, tx* 35.5, ty* 35.5);
+       explore_last_x = tx;
+       explore_last_y = ty;
 
-    // 4. 下发新目标
-    ai.DebugText("祭司大人要走到 " + QString::number(tx) + "," + QString::number(ty));
-    ai.HumanMove(flamen->SN, tx* 35.5, ty* 35.5);
-    explore_last_x = tx;
-    explore_last_y = ty;
 }
 // 祭司逃跑策略
 int arrow_allowed = 0;
@@ -3409,11 +3575,15 @@ void attack(){
     // 这一步放在祭司走位之前，祭司才能知道"塔有没有人扛住"。
     tank_enemy_towers_for_priest(priest);
 
+    // 祭司保命优先：挨打 / 兵线贴脸 -> 立刻往回撤，不管它在转化、治疗还是走路。
+    // 撤的时候本帧就不让它转化/治疗/跟队了。
+    priest_fleeing = priest_survive_step(priest);
+
     // 祭司永远跟队伍走（不管剩多少血）：能转化就转化，没人可转化就吊在队长后面
     // 10 格，站住了再给附近残血的队友回血。
     if (priest && leader && leader != priest){
         attack_log(LOG_PRIEST_MODE, "祭司跟随队长，优先转化投石车");
-        if (priest->NowState == HUMAN_STATE_IDLE){
+        if (!priest_fleeing && priest->NowState == HUMAN_STATE_IDLE){
             int convert_target = -1;
             double best_score = 0;
             if (priest->ConvertCooldown <= 0){
@@ -3473,6 +3643,21 @@ void attack(){
                 const int REAR = 5;      // 只吊在队长后面 5 格：再靠后既治不到人也转化不到
                 int hx = safe(leader->BlockDR + int(bx / blen * REAR + (bx >= 0 ? 0.5 : -0.5)));
                 int hy = safe(leader->BlockUR + int(by / blen * REAR + (by >= 0 ? 0.5 : -0.5)));
+                // 落点别扎进敌人堆里：离最近敌人太近就再往外推 6 格（"远一点的地方"）
+                {
+                    int nex = -1, ney = -1; double ned = 1e18;
+                    if (nearest_enemy_xy(hx, hy, nex, ney, ned) && ned < PRIEST_FLEE_R + 3.0){
+                        double ddx = double(hx - nex), ddy = double(hy - ney);
+                        double dl = sqrt(ddx * ddx + ddy * ddy);
+                        if (dl < 0.001){
+                            ddx = double(hx - leader->BlockDR); ddy = double(hy - leader->BlockUR);
+                            dl = sqrt(ddx * ddx + ddy * ddy);
+                        }
+                        if (dl < 0.001){ ddx = 1.0; ddy = 0.0; dl = 1.0; }
+                        hx = safe(hx + int(ddx / dl * 6.0 + (ddx >= 0 ? 0.5 : -0.5)));
+                        hy = safe(hy + int(ddy / dl * 6.0 + (ddy >= 0 ? 0.5 : -0.5)));
+                    }
+                }
                 if (!can_pass(hx, hy)){                    // 那格不能站就找旁边的空地
                     bool found = false;
                     for (int r = 1; r <= 4 && !found; r++){
@@ -3527,12 +3712,12 @@ void attack(){
                 }
             }
         }
-    }else{
+    }else if (!priest_fleeing){
         attack_log(LOG_PRIEST_MODE, "祭司没有队长可跟，回撤守塔/回市镇中心");
         priest_guard();      // 血少 / 没有队长 -> 回家、躲塔、脱战回血那套
     }
 
-    priest_priority_convert(priest);
+    if (!priest_fleeing) priest_priority_convert(priest);
     maintain_priest_guard(priest, leader);
 
     // 看到敌方来兵但眼下打不了（没贴上/没齐）：立刻后撤到集结区，把敌人引出来再打
@@ -3680,6 +3865,9 @@ void attack(){
 int fight = 0;
 // 阶段管理函数
 void manage(){
+    // 卡住诊断：每帧扫一遍全军（谁在原地不动就报一条 DebugText）。放在 manage 最前面，
+    // 这样不管这一帧是集结、跟队、推进还是防守在驱动军队，卡住的都能被报出来。
+    scan_stuck_armies();
     if (now_stage == STAGE_FIRST){
         // 时代升级在所有事情优先级之前
         for (tagBuilding& building : info.buildings){
