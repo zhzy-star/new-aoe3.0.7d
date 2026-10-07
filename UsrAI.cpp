@@ -2359,59 +2359,7 @@ static void maintain_priest_guard(tagArmy* priest, tagArmy* leader){
     }
 }
 
-// 让己方投石车优先攻击敌方投石车，目标保持到目标消失。
-static void focus_enemy_siege(tagArmy* leader){
-    int target_sn = -1;
-    double best = 1e18;
-    const int from_x = leader ? leader->BlockDR : center_x;
-    const int from_y = leader ? leader->BlockUR : center_y;
-    for (const tagArmy& enemy : info.enemy_armies){
-        if (enemy.Sort != AT_STONE_THROWER || enemy.Blood <= 0) continue;
-        double d = find_distance(from_x, from_y, enemy.BlockDR, enemy.BlockUR);
-        if (target_sn < 0 || d < best){
-            target_sn = enemy.SN;
-            best = d;
-        }
-    }
-    if (target_sn < 0) return;
-    for (tagArmy& army : info.armies){
-        if (army.Sort == AT_STONE_THROWER && army.Blood > 0 &&
-            army.NowState == HUMAN_STATE_IDLE){
-            ai.HumanAction(army.SN, target_sn);
-        }
-    }
-}
-
-// 对已发现的敌方投石车追加定点打击，避免己方投石车因射程或路径问题停火。
-static void pinpoint_enemy_siege(tagArmy* leader){
-    static int last_target_sn = -1;
-    static int last_strike_frame = -100000;
-    int target_sn = -1;
-    int target_x = -1, target_y = -1;
-    double best = 1e18;
-    const int from_x = leader ? leader->BlockDR : center_x;
-    const int from_y = leader ? leader->BlockUR : center_y;
-    for (const tagArmy& enemy : info.enemy_armies){
-        if (enemy.Sort != AT_STONE_THROWER || enemy.Blood <= 0) continue;
-        double d = find_distance(from_x, from_y, enemy.BlockDR, enemy.BlockUR);
-        if (target_sn < 0 || d < best){
-            target_sn = enemy.SN;
-            target_x = enemy.BlockDR;
-            target_y = enemy.BlockUR;
-            best = d;
-        }
-    }
-    if (target_sn < 0) return;
-    if (target_sn == last_target_sn && info.GameFrame - last_strike_frame < 24) return;
-    for (const tagArmy& army : info.armies){
-        if (army.Sort != AT_STONE_THROWER || army.Blood <= 0) continue;
-        ai.PinPointStrike(army.SN, (target_x + 0.5) * BLOCKSIDELENGTH,
-                          (target_y + 0.5) * BLOCKSIDELENGTH);
-    }
-    last_target_sn = target_sn;
-    last_strike_frame = info.GameFrame;
-}
-
+// （投石车不再单独"优先打对方投石车 / 定点打击"了：它和远程单位一样，只打统一集火目标。）
 // 祭司优先转换投石车，其次转换高生命值单位，再回退到普通远程单位。
 static void priest_priority_convert(tagArmy* priest){
     if (!assault_started || priest == nullptr || priest->Blood <= 0 ||
@@ -4314,7 +4262,7 @@ void attack(){
         }
     }
 
-    if (in_battle && gathered) focus_enemy_siege(leader);
+    // （投石车这里不再单独优先打对方投石车了，跟远程单位一样只打统一集火目标。）
 
     // 兵线清空后：先安排近战兵去武器场边上的敌箭塔下扛伤，祭司再进去转化。
     // 这一步放在祭司走位之前，祭司才能知道"塔有没有人扛住"。
@@ -4506,8 +4454,6 @@ void attack(){
         attack_log_now("敌人不进来：重新派探针去撩");
     }
 
-    if (can_fight) pinpoint_enemy_siege(leader);
-
     // 打起来了也别让掉队的站着不动：把没跟上队形的人往锚点收（不打断正在动手的）。
     // 不再依赖 gathered——队形就算齐了，新造出来的兵也得自己跟上，否则会一直杵在出生点。
     if (form_x >= 0 && form_y >= 0){
@@ -4566,7 +4512,6 @@ void attack(){
         }
     }
     if (in_assault && !wave_cleared()){
-        pinpoint_enemy_siege(leader);
         static int focus_b = -1;
         bool focus_ok = false;
         for (const tagBuilding& b : info.enemy_buildings){
