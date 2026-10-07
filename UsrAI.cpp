@@ -10,6 +10,27 @@ tagGame tagUsrGame;
 ins UsrIns;
 /*##########DO NOT MODIFY THE CODE ABOVE##########*/
 
+#include "MainWidget.h"     // 只为了拿 g_mainWidget / GameOverBroadCast（收尾用，不改别的文件）
+
+// ===== 游戏结束收尾 =====
+// 结束流程是 MainWidget::HandleGameOver() -> exit(0)：不做栈展开、也不停 AI 线程，
+// 于是全局对象/Qt 收尾时 AI 线程还在跑、还在读写全局数据，容易在收尾阶段报 fatal。
+// 只能在 UsrAI.cpp 里补：挂上"游戏结束"广播，在 exit(0) 之前把本 AI 线程停干净，
+// 并让 processData 之后直接返回，不再碰任何引擎数据。
+static bool g_usrAI_over = false;       // 结束时置位：processData 变成空转
+static bool g_usrAI_hooked = false;     // 只挂一次广播
+
+static void usrAI_onGameOver(){
+    g_usrAI_over = true;
+    if (g_mainWidget != nullptr){
+        AI* me = g_mainWidget->getUsrAI();
+        if (me != nullptr){
+            me->stopProcessing();       // 置停止位并唤醒
+            me->wait(500);              // 有界等待，把这条线程在线程销毁前收掉
+        }
+    }
+}
+
 tagInfo info;
 int my_map[100][100];
 int center_x, center_y = 0, center_SN;
@@ -26,9 +47,15 @@ static const int RALLY_ADVANCE_STEP = 1;  // 清掉一波兵线后，集结点�
 static const int RALLY_STOP_DIST = 6;     // 集结点最多压到离敌营这么近，再近就直接打营
 static const int LINE_CLEAR_MS = 4000;    // 连续这么久不接敌，才算这条兵线清空了
 static const int RALLY_ADVANCE_MS = 3000; // 清空之后，每这么久把集结点往前挪一步
+static const int RALLY_WAIT_MS = 60000;   // 集结最多等这么久，再等不出来就按现状推进（防卡死）
+static const double BAIT_SIGHT_R = 22.0;  // 队长这个范围内看到敌兵 = "来兵了"，立刻后撤
+static const double PROBE_ARRIVE_R = 4.0; // 探针走到离目标这么近，就算"摸到武器场了"
+static bool probe_line_clear = false;     // 探针一路摸到武器场、全程没遇到兵线 -> 兵线清空
 static bool enemy_line_alive = false;     // 当前这条兵线还在不在
+static bool enemy_wave_cleared = false;   // 至少打空过一波兵线（探针确认或计时判定），且之后没再来新兵线
 static int enemy_line_clear_frame = -1;   // 不接敌是从哪一帧开始的
 static int rally_advance_frame = -1;      // 上一次把集结点前移的帧（-1 = 清空后重新计时）
+static int rally_begin_frame = -1;        // 这一轮集结是从哪一帧开始的
 static bool assault_started = false;
 static int last_enemy_contact_x = -1;
 static int last_enemy_contact_y = -1;
@@ -37,6 +64,8 @@ static int rally_x = -1;
 static int rally_y = -1;
 static int rally_target_x = -1;
 static int rally_target_y = -1;
+// 探路锁定的本轮最终目标（看到敌方武器场后就是武器场）：定下来就不再改。
+static int scout_dd_x = -1, scout_dd_y = -1;
 
 // 拉扯突击者：一次只保留一个，回到初始位置后才恢复为普通战斗单位。
 static int skirmisher_sn = -1;
@@ -46,6 +75,7 @@ static bool skirmisher_retreating = false;
 static bool skirmisher_done = false;
 static int skirmisher_last_command_frame = -100000;
 static std::vector<int> attack_guard_sn;
+static std::vector<int> tank_assigned_sn;   // 本帧被派去敌箭塔下扛伤的近战（护卫别再拉走他们）
 
 std::vector<tagFarmer>idleFarmer;
 std::vector<tagFarmer>collectFarmer;
@@ -883,6 +913,20 @@ static bool is_enemy_ranged(tagArmy enemy){
     }
 }
 
+// 是不是近战兵种：挡箭塔伤害、贴脸扛伤只派近战；远程/祭司/投石车不算。
+// （和 is_enemy_ranged 一个口径，反过来用）
+static bool is_melee_sort(int sort){
+    switch (sort){
+    case AT_PRIEST:
+    case AT_SLINGER: case AT_BOWMAN: case AT_IMPROVED:
+    case AT_COMPOSITE_BOWMAN: case AT_CHARIOT_ARCHER:
+    case AT_STONE_THROWER: case AT_SHIP:
+        return false;
+    default:
+        return true;
+    }
+}
+
 // 敌方单位的攻击/转化射程（格）：走位时按"离对方射程还剩多少格"算，而不是只看直线距离，
 // 这样被远程打的时候会主动往外挪，退出对方射程
 static double enemy_range_blocks(int sort){
@@ -912,7 +956,8 @@ static bool can_pass(int x, int y){
 static const int LOG_RALLY = 1, LOG_GATHER = 2, LOG_READY = 3, LOG_FORM = 4,
                  LOG_FOCUS = 5, LOG_BUILD = 6, LOG_GOAL = 7, LOG_PRIEST_CONVERT = 8,
                  LOG_PRIEST_MODE = 9, LOG_STOCK = 10, LOG_FIGHT = 11,
-                 LOG_LOCK = 12, LOG_RETREAT = 13, LOG_PRIEST_HEAL = 14;
+                 LOG_LOCK = 12, LOG_RETREAT = 13, LOG_PRIEST_HEAL = 14,
+                 LOG_YARD_WAIT = 15;
 struct AttackLogSlot { int key; QString msg; int frame; };
 static void attack_log(int key, const QString& msg){
     static std::vector<AttackLogSlot> seen;
@@ -1039,9 +1084,9 @@ static bool find_standable(int x, int y, int& out_x, int& out_y, int margin = 2,
 
 // ===== 进攻队形：等"人差不多齐、位置差不多"再打 =====
 // 队形半径（格）：战斗单位大多聚到锚点这么近，才算人齐了。
-static const double COHESION_R = 8.0;
-static const double COHESION_RATIO = 0.7;      // 至少这么多人靠拢才算齐
-static const int REGROUP_WAIT_MS = 20000;      // 收拢最长等这么久（有人卡死时的兜底）
+static const double COHESION_R = 20.0;
+static const double COHESION_RATIO = 0.6;      // 至少这么多人靠拢才算齐
+static const int REGROUP_WAIT_MS = 8000;      // 收拢最长等这么久（有人卡死时的兜底）
 static int regroup_cmd_frame = -100000;        // 收拢/跟队下令的节流
 static int regroup_begin_frame = -1;           // 这一轮"没齐"是从哪一帧开始的
 static bool regroup_giveup = false;            // 等太久就按现状推进，直到真的聚齐再恢复
@@ -1081,6 +1126,62 @@ static bool army_under_attack(){
         }
     }
     return false;
+}
+
+// 队长周围 radius 格内有没有看到敌兵。用来判"敌方来兵了"——看到就立刻后撤骗兵，
+// 不等队形齐、也不等挨打。
+static bool enemy_approaching(const tagArmy* leader, double radius){
+    if (leader == nullptr) return !info.enemy_armies.empty();
+    for (const tagArmy& enemy : info.enemy_armies){
+        if (enemy.Blood <= 0) continue;
+        if (find_distance(leader->BlockDR, leader->BlockUR,
+                          enemy.BlockDR, enemy.BlockUR) <= radius) return true;
+    }
+    return false;
+}
+
+// 敌方"兵线 + 建筑"是否已经清空（只看视野内）：
+// 没有任何敌军，且除了武器场（要留着给祭司转化）之外没有别的敌建筑。
+// 只有清空之后才允许转化武器场——转化=胜利，所以先把场子清干净。
+static bool enemy_cleared(){
+    for (const tagArmy& e : info.enemy_armies){
+        if (e.Blood > 0) return false;          // 还有敌军
+    }
+    for (const tagBuilding& b : info.enemy_buildings){
+        if (b.Type == BUILDING_SIEGE) continue; // 武器场要留着转化，不算
+        return false;                           // 还有别的敌建筑
+    }
+    return true;
+}
+
+// 敌方"兵线"是否已经清空：视野里没有活着的敌兵，而且这一波兵线已经确认打完
+// （探针摸到武器场一路无兵，或计时判定清空）。转化武器场=胜利，必须等兵线清空
+// 之后才转化，免得身上还挂着一波兵就急着冲进去。
+// 注意：这里只看兵线，不要求把敌方箭塔都拆掉——塔交给近战兵扛伤，
+// 祭司躲在后面安全转化（见 tank_enemy_towers_for_priest / yard_convert_ready）。
+static bool wave_cleared(){
+    for (const tagArmy& e : info.enemy_armies){
+        if (e.Blood > 0) return false;          // 视野里还有敌兵 -> 兵线没清
+    }
+    return !enemy_line_alive && (probe_line_clear || enemy_wave_cleared);
+}
+
+// 这两个用到 enemy_siege_yard，在下面才定义：先声明，供祭司转化处调用。
+static bool yard_convert_ready(const tagArmy* priest);
+static bool tank_enemy_towers_for_priest(tagArmy* priest);
+static int  enemy_siege_yard(int* out_x, int* out_y);
+static int  yard_threat_towers(int yard_x, int yard_y,
+                               int* out_sn, int* out_x, int* out_y, int cap);
+
+// 视野里"够得着"的敌方武器场 SN（建筑按左上角坐标算，给 +6 格宽限）；没有返回 -1
+static int yard_in_reach(const tagArmy* priest){
+    if (priest == nullptr) return -1;
+    for (const tagBuilding& b : info.enemy_buildings){
+        if (b.Type != BUILDING_SIEGE) continue;
+        if (find_distance(priest->BlockDR, priest->BlockUR, b.BlockDR, b.BlockUR)
+            <= double(DIS_PRIEST) + 6.0) return b.SN;
+    }
+    return -1;
 }
 
 // 队形锚点：默认以队长为矛头；队长一个人冲到前面去了，就改用大部队重心的位置，
@@ -1328,21 +1429,27 @@ static void record_enemy_contact(){
 }
 
 static bool choose_rally_point(){
-    // 基准点取"敌方营地"：看得见的敌方建筑里，离我方市镇中心最近的那座；
-    // 只碰到野战部队（建筑都不在视野里）才退回最近一次敌情的位置。
+    // 基准点：① 最终 aim（看到敌方武器场后就是武器场）优先——集结点必须跟着最终目标；
+    //        ② 没有 aim 时才取"看得见的敌方建筑里离我方市镇中心最近的那座"；
+    //        ③ 连敌建筑都没有（只碰到野战部队）才退回最近一次敌情的位置。
     int enemy_x = -1, enemy_y = -1;
-    double best_camp = -1;
-    for (const tagBuilding& b : info.enemy_buildings){
-        double d = find_distance(center_x, center_y, b.BlockDR, b.BlockUR);
-        if (best_camp < 0 || d < best_camp){
-            best_camp = d;
-            enemy_x = b.BlockDR;
-            enemy_y = b.BlockUR;
+    if (scout_dd_x >= 0){
+        enemy_x = scout_dd_x;
+        enemy_y = scout_dd_y;
+    }else{
+        double best_camp = -1;
+        for (const tagBuilding& b : info.enemy_buildings){
+            double d = find_distance(center_x, center_y, b.BlockDR, b.BlockUR);
+            if (best_camp < 0 || d < best_camp){
+                best_camp = d;
+                enemy_x = b.BlockDR;
+                enemy_y = b.BlockUR;
+            }
         }
-    }
-    if (enemy_x < 0){
-        enemy_x = last_enemy_contact_x;
-        enemy_y = last_enemy_contact_y;
+        if (enemy_x < 0){
+            enemy_x = last_enemy_contact_x;
+            enemy_y = last_enemy_contact_y;
+        }
     }
     if (enemy_x < 0 || enemy_y < 0) return false;
 
@@ -1362,11 +1469,11 @@ static bool choose_rally_point(){
     }
     if (len < 0.001) return false;
 
-    rally_x = safe(enemy_x + int(dx / len * RALLY_BACKOFF + (dx >= 0 ? 0.5 : -0.5)));
-    rally_y = safe(enemy_y + int(dy / len * RALLY_BACKOFF + (dy >= 0 ? 0.5 : -0.5)));
+    int nx = safe(enemy_x + int(dx / len * RALLY_BACKOFF + (dx >= 0 ? 0.5 : -0.5)));
+    int ny = safe(enemy_y + int(dy / len * RALLY_BACKOFF + (dy >= 0 ? 0.5 : -0.5)));
     // 集结点是全军要站的地方：按地图形势挑，水里/资源上/贴着建筑都不行
     int rx, ry;
-    if (!find_standable(rally_x, rally_y, rx, ry, 2, 6)) return false;
+    if (!find_standable(nx, ny, rx, ry, 2, 6)) return false;   // 找不到落脚点就先不算，下次再试
     rally_x = rx;
     rally_y = ry;
     attack_log(LOG_RALLY, "集结点确定: " + QString::number(rally_x) + "," + QString::number(rally_y) +
@@ -1447,12 +1554,22 @@ static bool gather_army(){
         if (d > priest_best){ priest_best = d; priest_slot = i; }
     }
 
+    // 卡死过一回：只对 IDLE 下令，结果一群人堵在自家建筑堆里一直保持 WALKING，
+    // 从此再没拿到过移动令，集结 0/20 死等到超时。所以这里定期对"还没到位"的
+    // 单位重发一次命令（走路中的也重发），把堵住的重新解一次路。
+    static int gather_reorder_frame = -100000;
+    const bool reorder = (info.GameFrame - gather_reorder_frame >= 60);
+    if (reorder) gather_reorder_frame = info.GameFrame;
+
     int near_count = 0;
+    int moving_count = 0;
     for (tagArmy& army : info.armies){
         if (army.Blood <= 0) continue;
+        if (army.Sort != AT_PRIEST && army.NowState != HUMAN_STATE_IDLE) moving_count++;
         if (army.Sort == AT_PRIEST){
-            if (army.NowState == HUMAN_STATE_IDLE && find_distance(army.BlockDR, army.BlockUR,
-                    positions[priest_slot].x, positions[priest_slot].y) > 2.5){
+            if ((army.NowState == HUMAN_STATE_IDLE || reorder) &&
+                find_distance(army.BlockDR, army.BlockUR,
+                              positions[priest_slot].x, positions[priest_slot].y) > 2.5){
                 ai.HumanMove(army.SN, (positions[priest_slot].x + 0.5) * BLOCKSIDELENGTH,
                              (positions[priest_slot].y + 0.5) * BLOCKSIDELENGTH);
             }
@@ -1462,7 +1579,8 @@ static bool gather_army(){
         if (slot_index == priest_slot) slot_index++;
         if (slot_index >= (int)positions.size()) slot_index = (int)positions.size() - 1;
         const Point& rally_position = positions[slot_index++];
-        if (army.NowState == HUMAN_STATE_IDLE && find_distance(army.BlockDR, army.BlockUR, rally_position.x, rally_position.y) > 2.5){
+        if ((army.NowState == HUMAN_STATE_IDLE || reorder) &&
+            find_distance(army.BlockDR, army.BlockUR, rally_position.x, rally_position.y) > 2.5){
             ai.HumanMove(army.SN, (rally_position.x + 0.5) * BLOCKSIDELENGTH,
                          (rally_position.y + 0.5) * BLOCKSIDELENGTH);
         }
@@ -1480,7 +1598,7 @@ static bool gather_army(){
         last_pct = pct;
         attack_log(LOG_GATHER, "集结中: " + QString::number(near_count) + "/" +
                    QString::number(required) + " 到位（" + QString::number(pct) + "%，全军 " +
-                   QString::number(alive) + " 人）");
+                   QString::number(alive) + " 人，在路上 " + QString::number(moving_count) + "）");
     }
 
     if (near_count >= required && priest != nullptr &&
@@ -1514,10 +1632,13 @@ static bool run_skirmisher(tagArmy* leader){
     }
     if (skirmisher_done) return false;
 
-    const int target_x = rally_target_x >= 0 ? rally_target_x
-        : (last_enemy_contact_x >= 0 ? last_enemy_contact_x : safe(MAP_L - 1 - center_x));
-    const int target_y = rally_target_y >= 0 ? rally_target_y
-        : (last_enemy_contact_y >= 0 ? last_enemy_contact_y : safe(MAP_U - 1 - center_y));
+    // 探针的目标就是最终 aim（看到武器场后就是武器场），没有才退回到集结点方向/最近敌情
+    const int target_x = scout_dd_x >= 0 ? scout_dd_x
+        : (rally_target_x >= 0 ? rally_target_x
+        : (last_enemy_contact_x >= 0 ? last_enemy_contact_x : safe(MAP_L - 1 - center_x)));
+    const int target_y = scout_dd_y >= 0 ? scout_dd_y
+        : (rally_target_y >= 0 ? rally_target_y
+        : (last_enemy_contact_y >= 0 ? last_enemy_contact_y : safe(MAP_U - 1 - center_y)));
     if (skirmisher == nullptr){
         // 原 attack() 已经选出的队长就是突击者，保持原探路兵不变。
         if (leader == nullptr || leader->Sort == AT_PRIEST ||
@@ -1541,6 +1662,19 @@ static bool run_skirmisher(tagArmy* leader){
             threatened = true;
             break;
         }
+    }
+
+    // 探针一路摸到目标（敌方武器场）而全程没遇到兵线 -> 判定"敌方兵线已清空"，
+    // 之后全队直接扑武器场（不打箭塔）。这就是"兵线清空"的检测方式。
+    if (!threatened && !skirmisher_retreating &&
+        find_distance(skirmisher->BlockDR, skirmisher->BlockUR, target_x, target_y) <= PROBE_ARRIVE_R){
+        probe_line_clear = true;
+        enemy_wave_cleared = true;
+        enemy_line_alive = false;
+        enemy_line_clear_frame = -1;
+        skirmisher_done = true;
+        attack_log_now("探针摸到敌方武器场且全程无兵线：兵线清空，直扑武器场（不打箭塔）");
+        return false;
     }
 
     if (threatened) skirmisher_retreating = true;
@@ -1629,6 +1763,21 @@ static void maintain_priest_guard(tagArmy* priest, tagArmy* leader){
     }
     attack_guard_sn = alive_guard;
 
+    // 兵线清空、武器场边上还有敌箭塔时：护卫改成"站到祭司和最近的塔之间当肉盾"，
+    // 并且不把已经贴在塔下扛伤的近战拉回来（他们在扛塔，不在祭司身边）。
+    int yx = -1, yy = -1, tn = 0;
+    int t_sn[8], t_x[8], t_y[8];
+    int shield_x = -1, shield_y = -1;
+    if (wave_cleared() && enemy_siege_yard(&yx, &yy) >= 0){
+        tn = yard_threat_towers(yx, yy, t_sn, t_x, t_y, 8);
+        double best = 1e18;
+        for (int t = 0; t < tn; t++){
+            const double d = find_distance(priest->BlockDR, priest->BlockUR, t_x[t], t_y[t]);
+            if (d < best){ best = d; shield_x = t_x[t]; shield_y = t_y[t]; }
+        }
+    }
+    const bool shield_mode = (shield_x >= 0);
+
     while ((int)attack_guard_sn.size() < 5){
         int candidate = -1;
         double best = 1e18;
@@ -1636,6 +1785,20 @@ static void maintain_priest_guard(tagArmy* priest, tagArmy* leader){
             if (army.Blood <= 0 || army.Sort == AT_PRIEST ||
                 army.Sort == AT_STONE_THROWER || army.SN == skirmisher_sn ||
                 (leader != nullptr && army.SN == leader->SN)) continue;
+            if (shield_mode && !is_melee_sort(army.Sort)) continue;   // 当肉盾只派近战
+            bool assigned = false;                                    // 正被派去扛塔的不当护卫
+            for (size_t k = 0; k < tank_assigned_sn.size(); k++){
+                if (tank_assigned_sn[k] == army.SN){ assigned = true; break; }
+            }
+            if (assigned) continue;
+            bool tanking = false;                                     // 在塔下扛伤的不拉回来
+            for (int t = 0; t < tn; t++){
+                if (find_distance(army.BlockDR, army.BlockUR, t_x[t], t_y[t]) <= 6.0){
+                    tanking = true;
+                    break;
+                }
+            }
+            if (tanking) continue;
             bool used = false;
             for (int sn : attack_guard_sn){
                 if (sn == army.SN){ used = true; break; }
@@ -1654,11 +1817,29 @@ static void maintain_priest_guard(tagArmy* priest, tagArmy* leader){
 
     const int guard_dx[5] = {-2, 2, 0, 0, -2};
     const int guard_dy[5] = { 0, 0,-2, 2, -2};
+    // 有塔要挡时：方向换成"祭司 -> 最近的塔"，护卫排到祭司前面当盾牌
+    double sx = 0.0, sy = 0.0;
+    if (shield_mode){
+        sx = double(shield_x - priest->BlockDR);
+        sy = double(shield_y - priest->BlockUR);
+        double slen = sqrt(sx * sx + sy * sy);
+        if (slen < 0.001){ sx = 1.0; sy = 0.0; slen = 1.0; }
+        sx /= slen; sy /= slen;
+    }
+    const int shield_off[5] = { 0, -1, 1, -2, 2 };
+    auto irnd = [](double v)->int{ return int(v + (v >= 0 ? 0.5 : -0.5)); };
     for (int i = 0; i < (int)attack_guard_sn.size() && i < 5; i++){
         for (tagArmy& army : info.armies){
             if (army.SN != attack_guard_sn[i] || army.Blood <= 0) continue;
-            int tx = safe(priest->BlockDR + guard_dx[i]);
-            int ty = safe(priest->BlockUR + guard_dy[i]);
+            int tx, ty;
+            if (shield_mode){
+                const int front = (i >= 3) ? 3 : 2;      // 前两排：距离祭司 2 / 3 格
+                tx = safe(priest->BlockDR + irnd(sx * front - sy * shield_off[i]));
+                ty = safe(priest->BlockUR + irnd(sy * front + sx * shield_off[i]));
+            }else{
+                tx = safe(priest->BlockDR + guard_dx[i]);
+                ty = safe(priest->BlockUR + guard_dy[i]);
+            }
             if (army.NowState == HUMAN_STATE_IDLE &&
                 find_distance(army.BlockDR, army.BlockUR, tx, ty) > 2.5){
                 ai.HumanMove(army.SN, (tx + 0.5) * BLOCKSIDELENGTH,
@@ -1726,6 +1907,18 @@ static void pinpoint_enemy_siege(tagArmy* leader){
 static void priest_priority_convert(tagArmy* priest){
     if (!assault_started || priest == nullptr || priest->Blood <= 0 ||
         priest->NowState != HUMAN_STATE_IDLE || priest->ConvertCooldown > 0) return;
+    // ① 胜利条件：够得着敌方武器场、兵线已清空、且边上箭塔有近战扛着 -> 转化它
+    const int yard_sn = yard_in_reach(priest);
+    if (yard_sn >= 0){
+        if (yard_convert_ready(priest)){
+            attack_log(LOG_PRIEST_CONVERT, "祭司转化敌方武器场: SN=" + QString::number(yard_sn));
+            ai.HumanAction(priest->SN, yard_sn);
+        }else{
+            attack_log(LOG_YARD_WAIT, "武器场已够得着，但兵线没清空/近战还没扛住箭塔：暂不转化");
+        }
+        return;     // 武器场在射程内就只做这一件事（要么转化，要么等清场/扛塔）
+    }
+    // ② 其次才是敌方部队
     int target_sn = -1;
     double best = -1e18;
     for (const tagArmy& enemy : info.enemy_armies){
@@ -1777,19 +1970,30 @@ void priest_guard(){
     int convert_target = -1;
     double best_score = 0;
     if (priest->ConvertCooldown <= 0){
-        for (const tagArmy& enemy : info.enemy_armies){
-            double dis = find_distance(priest->BlockDR, priest->BlockUR, enemy.BlockDR, enemy.BlockUR);
-            const bool is_siege = (enemy.Sort == AT_STONE_THROWER);
-            // 普通目标必须在转化射程内；防守时投石车放宽到 +4 格，祭司自己会走过去
-            const double reach = (siege_first && is_siege) ? siege_approach : double(DIS_PRIEST);
-            if (dis > reach) continue;
-            double score = -dis;
-            if (siege_first && is_siege)           score += SIEGE_CONVERT_BONUS;   // 防守：投石车最优先
-            if (enemy.WorkObjectSN == priest->SN) score += 100;   // 正在打自己的最优先
-            if (is_enemy_ranged(enemy))            score += 30;
-            if (convert_target == -1 || score > best_score){
-                convert_target = enemy.SN;
-                best_score = score;
+        // 胜利条件是转化敌方武器场，但要等"兵线清空 + 边上箭塔有近战扛住"之后再转化：
+        // 够得着但没清完/没扛住就先打别的，别急着转化。
+        const int yard_sn = yard_in_reach(priest);
+        if (yard_sn >= 0 && yard_convert_ready(priest)){
+            convert_target = yard_sn;
+            attack_log(LOG_PRIEST_CONVERT, "祭司转化敌方武器场: SN=" + QString::number(yard_sn));
+        }else if (yard_sn >= 0){
+            attack_log(LOG_YARD_WAIT, "武器场已够得着，但兵线没清空/近战还没扛住箭塔：暂不转化");
+        }
+        if (convert_target == -1){
+            for (const tagArmy& enemy : info.enemy_armies){
+                double dis = find_distance(priest->BlockDR, priest->BlockUR, enemy.BlockDR, enemy.BlockUR);
+                const bool is_siege = (enemy.Sort == AT_STONE_THROWER);
+                // 普通目标必须在转化射程内；防守时投石车放宽到 +4 格，祭司自己会走过去
+                const double reach = (siege_first && is_siege) ? siege_approach : double(DIS_PRIEST);
+                if (dis > reach) continue;
+                double score = -dis;
+                if (siege_first && is_siege)           score += SIEGE_CONVERT_BONUS;   // 防守：投石车最优先
+                if (enemy.WorkObjectSN == priest->SN) score += 100;   // 正在打自己的最优先
+                if (is_enemy_ranged(enemy))            score += 30;
+                if (convert_target == -1 || score > best_score){
+                    convert_target = enemy.SN;
+                    best_score = score;
+                }
             }
         }
     }
@@ -1918,26 +2122,179 @@ void priest_guard(){
     if (heal_target != -1) ai.HumanAction(priest->SN, heal_target);
 }
 // ===== 探路 =====
-// 探路锁定的本轮最终目标：第一次探到的敌情就定下来，之后不因视野刷新而改向。
-static int scout_dd_x = -1, scout_dd_y = -1;
+// scout_dd_x / scout_dd_y（本轮最终目标）定义在文件开头，供探针和推进共用。
 // 地图中心这一站是否已经走完；走完就直奔敌方角落。
 static bool scout_center_done = false;
 
 int find_enemy_ = 0;
+// 敌方的武器场（攻城武器厂）：本局胜利条件就是"用祭司把它转化过来"（见 MainWidget::isWin），
+// 所以它是全队的最终目标。返回 SN（同时带出左上角坐标），没有就返回 -1。
+static int enemy_siege_yard(int* out_x = nullptr, int* out_y = nullptr){
+    int best_sn = -1;
+    double best_d = 1e18;
+    for (const tagBuilding& b : info.enemy_buildings){
+        if (b.Type != BUILDING_SIEGE) continue;
+        double d = find_distance(center_x, center_y, b.BlockDR, b.BlockUR);
+        if (best_sn < 0 || d < best_d){
+            best_sn = b.SN;
+            best_d = d;
+            if (out_x != nullptr) *out_x = b.BlockDR;
+            if (out_y != nullptr) *out_y = b.BlockUR;
+        }
+    }
+    return best_sn;
+}
+
+// ===== 兵线清空后：近战兵扛箭塔，掩护祭司转化武器场 =====
+// 武器场边上可能还立着敌方箭塔，会射正在转化的祭司。做法：把近战兵贴到塔下打，
+// 箭塔的仇恨就落在离它最近的近战兵身上，祭司站在后面转化就不掉血；一次派几个
+// 近战"分别扛伤"，血掉多的先撤下去、换血厚的顶上。
+static const int TANK_PER_TOWER   = 3;      // 每座威胁武器场的箭塔派几个近战去扛
+static const double TANK_MIN_HP   = 0.5;    // 血量比例低于这个就不派新兵去顶了
+static const double TANK_RETREAT_HP = 0.4;  // 已经在扛的掉到这个比例就撤下来换人
+static const int PRIEST_WAIT_TOWER_MS = 20000;   // 祭司等近战扛塔最多等这么久（防卡死）
+static int priest_wait_tower_frame = -1;         // 祭司压着不转化、等近战扛塔的起始帧
+
+// 能打到武器场的敌箭塔（塔中心离武器场在射程 + 余量以内），写进 out。
+static int yard_threat_towers(int yard_x, int yard_y, int* out_sn, int* out_x, int* out_y, int cap){
+    int n = 0;
+    for (const tagBuilding& b : info.enemy_buildings){
+        if (b.Type != BUILDING_ARROWTOWER) continue;
+        if (b.Percent < 100) continue;                       // 没造完的塔不攻击
+        const int cx = b.BlockDR + 1, cy = b.BlockUR + 1;    // 2x2 塔的中心
+        if (find_distance(cx, cy, yard_x, yard_y) > double(DIS_ARROWTOWER) + 8.0) continue;
+        if (n >= cap) break;
+        out_sn[n] = b.SN; out_x[n] = cx; out_y[n] = cy;
+        n++;
+    }
+    return n;
+}
+
+// 能打到祭司的箭塔，是不是都有近战兵贴上去扛着了：贴到塔下（离塔中心 4 格内）、
+// 而且比祭司更靠近塔，才算"扛住"（塔会先打离它最近的单位）。
+static bool yard_towers_covered(const tagArmy* priest, int yard_x, int yard_y){
+    int t_sn[8], t_x[8], t_y[8];
+    const int tn = yard_threat_towers(yard_x, yard_y, t_sn, t_x, t_y, 8);
+    if (tn == 0) return true;                                // 没塔，天然安全
+    for (int t = 0; t < tn; t++){
+        const double pt_d = (priest != nullptr && priest->Blood > 0)
+            ? find_distance(priest->BlockDR, priest->BlockUR, t_x[t], t_y[t]) : 1e9;
+        bool covered = false;
+        for (const tagArmy& army : info.armies){
+            if (army.Blood <= 0 || !is_melee_sort(army.Sort)) continue;
+            const double a_d = find_distance(army.BlockDR, army.BlockUR, t_x[t], t_y[t]);
+            if (a_d <= 4.0 && a_d < pt_d + 0.5){             // 贴在塔下、比祭司更靠前
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) return false;                          // 还有塔没人扛
+    }
+    return true;
+}
+
+// 祭司现在能不能安全转化武器场：兵线已清空，且威胁武器场的箭塔都有近战扛着
+// （没塔则直接安全）。等近战到位最多等 PRIEST_WAIT_TOWER_MS，超时就硬上，防卡死。
+static bool yard_convert_ready(const tagArmy* priest){
+    if (!wave_cleared()) return false;                       // 兵线没清空 -> 不许转化
+    int yx = -1, yy = -1;
+    if (enemy_siege_yard(&yx, &yy) < 0) return false;        // 还没看到武器场
+    if (yard_towers_covered(priest, yx, yy)){
+        priest_wait_tower_frame = -1;
+        return true;
+    }
+    if (priest_wait_tower_frame < 0) priest_wait_tower_frame = info.GameFrame;
+    return (info.GameFrame - priest_wait_tower_frame) * TimePerFrame > PRIEST_WAIT_TOWER_MS;
+}
+
+// 每帧把近战兵分配到武器场边上的敌箭塔下扛伤：返回"该扛的都扛住了"。
+static bool tank_enemy_towers_for_priest(tagArmy* priest){
+    tank_assigned_sn.clear();                                // 本帧重新点名
+    int yard_x = -1, yard_y = -1;
+    if (enemy_siege_yard(&yard_x, &yard_y) < 0) return true; // 没看到武器场
+    if (!wave_cleared()) return false;                       // 兵线没清空：先清兵，不管塔
+
+    int t_sn[8], t_x[8], t_y[8];
+    const int tn = yard_threat_towers(yard_x, yard_y, t_sn, t_x, t_y, 8);
+    if (tn == 0) return true;
+
+    // 逐个威胁塔派人：优先挑血厚、离塔近、空闲的近战；一个人只扛一座塔。
+    std::vector<int> taken;
+    for (int t = 0; t < tn; t++){
+        int need = TANK_PER_TOWER;
+        for (const tagArmy& army : info.armies){
+            if (army.Blood <= 0 || !is_melee_sort(army.Sort)) continue;
+            if (find_distance(army.BlockDR, army.BlockUR, t_x[t], t_y[t]) <= 4.0){
+                need--;
+                tank_assigned_sn.push_back(army.SN);         // 已经在塔下的继续算扛塔
+            }
+        }
+        while (need-- > 0){
+            tagArmy* best = nullptr;
+            double best_key = -1e18;
+            for (tagArmy& army : info.armies){
+                if (army.Blood <= 0 || !is_melee_sort(army.Sort) || army.MaxBlood <= 0) continue;
+                if (army.NowState != HUMAN_STATE_IDLE) continue;   // 只调还没动身的
+                const double hp = double(army.Blood) / double(army.MaxBlood);
+                if (hp < TANK_MIN_HP) continue;                    // 血太少的不派（留着换血）
+                bool dup = false;
+                for (size_t k = 0; k < taken.size(); k++) if (taken[k] == army.SN){ dup = true; break; }
+                if (dup) continue;
+                const double d = find_distance(army.BlockDR, army.BlockUR, t_x[t], t_y[t]);
+                const double key = hp * 40.0 - d;                  // 血厚 + 离塔近
+                if (best == nullptr || key > best_key){ best_key = key; best = &army; }
+            }
+            if (best == nullptr) break;                            // 没人可派了
+            ai.HumanAction(best->SN, t_sn[t]);                     // 贴上去打塔 -> 塔先打他
+            taken.push_back(best->SN);
+            tank_assigned_sn.push_back(best->SN);
+        }
+    }
+
+    // 已经贴在塔下但掉血太多的：撤到祭司身后（塔够不着的位置），换血厚的顶上，
+    // 这样几波伤害由不同近战"分别扛"，不会一个人被磨死。
+    for (tagArmy& army : info.armies){
+        if (army.Blood <= 0 || !is_melee_sort(army.Sort) || army.MaxBlood <= 0) continue;
+        if (double(army.Blood) / double(army.MaxBlood) >= TANK_RETREAT_HP) continue;
+        double d_tower = 1e9;
+        for (int t = 0; t < tn; t++){
+            const double d = find_distance(army.BlockDR, army.BlockUR, t_x[t], t_y[t]);
+            if (d < d_tower) d_tower = d;
+        }
+        if (d_tower > 6.0) continue;                               // 没在扛塔就不用撤
+        if (priest == nullptr || priest->Blood <= 0) continue;
+        double bx = double(priest->BlockDR) - double(army.BlockDR);
+        double by = double(priest->BlockUR) - double(army.BlockUR);
+        double blen = sqrt(bx * bx + by * by);
+        if (blen < 0.001){ bx = 1.0; by = 0.0; blen = 1.0; }
+        int rx = safe(priest->BlockDR + int(bx / blen * 3.0 + (bx >= 0 ? 0.5 : -0.5)));
+        int ry = safe(priest->BlockUR + int(by / blen * 3.0 + (by >= 0 ? 0.5 : -0.5)));
+        if (!can_pass(rx, ry)) continue;
+        ai.HumanMove(army.SN, (rx + 0.5) * BLOCKSIDELENGTH, (ry + 0.5) * BLOCKSIDELENGTH);
+    }
+
+    return yard_towers_covered(priest, yard_x, yard_y);
+}
+
 // 首次探到敌情就锁定本轮目标（优先建筑，其次部队）。锁定后不再因视野刷新改向，
 // 由 find_enemy 的走位和 attack() 的队形推进共用这一套目标。
 static void scout_lock(const tagArmy& army){
+    // ① 敌方的武器场优先级最高：一旦看到就锁成最终 aim，之后不再改（胜利条件就是它）
+    int yard_x = -1, yard_y = -1;
+    if (enemy_siege_yard(&yard_x, &yard_y) >= 0){
+        if (scout_dd_x != yard_x || scout_dd_y != yard_y){
+            scout_dd_x = yard_x; scout_dd_y = yard_y;
+            attack_log(LOG_LOCK, "锁定敌方武器场（最终目标，之后不再改）: " +
+                       QString::number(scout_dd_x) + "," + QString::number(scout_dd_y));
+        }
+        find_enemy_ = 1;
+        return;
+    }
     if (scout_dd_x >= 0) return;
     double best = -1;
     for (const tagBuilding& b : info.enemy_buildings){
         double d = find_distance(army.BlockDR, army.BlockUR, b.BlockDR, b.BlockUR);
         if (best < 0 || d < best){ best = d; scout_dd_x = b.BlockDR; scout_dd_y = b.BlockUR; }
-    }
-    if (scout_dd_x < 0){
-        for (const tagArmy& e : info.enemy_armies){
-            double d = find_distance(army.BlockDR, army.BlockUR, e.BlockDR, e.BlockUR);
-            if (best < 0 || d < best){ best = d; scout_dd_x = e.BlockDR; scout_dd_y = e.BlockUR; }
-        }
     }
     if (scout_dd_x >= 0){
         attack_log(LOG_LOCK, "锁定本轮进攻目标: " + QString::number(scout_dd_x) + "," +
@@ -1996,7 +2353,7 @@ void find_enemy(tagArmy army){
     static int spiral_step = 0;              // 已经外扩到第几个候选（0 = 基准点本身）
     static int stay_cnt = 0;                 // 连续原地不动的帧数
     static int last_bx = -1, last_by = -1;
-    const int STAY_LIMIT = 20;
+    const int STAY_LIMIT = 100;
 
     // 换了执行探路的单位：跟踪状态全部重来，免得拿上一个单位的位置来判断
     if (army.SN != last_sn){
@@ -2088,27 +2445,49 @@ void defend(){
         if (tower.Percent < 100) continue;              // 没造完不能攻击
         int prime = -1, prime_d2 = 0;          // 优先目标：正在打祭司的敌人
         int fallback = -1, fallback_d2 = 0;    // 兜底目标：射程内最近的敌人
+        int siege_prime = -1, siege_prime_d2 = 0;      // 投石车：最弱优先级（留着给祭司转化）
+        int siege_fallback = -1, siege_fallback_d2 = 0;
         bool locked = false;                   // 已瞄准的敌人是否仍在射程内
+        int locked_sort = -1;                  // 锁着的是不是投石车
         for (const tagArmy& enemy : info.enemy_armies){
             const int dx = enemy.BlockDR - tower.BlockDR;
             const int dy = enemy.BlockUR - tower.BlockUR;
             const int d2 = dx * dx + dy * dy;
-            if (enemy.SN == tower.Project && d2 <= tower_r2) locked = true;   // 只有还在射程内才算锁定
+            if (enemy.SN == tower.Project && d2 <= tower_r2){                 // 只有还在射程内才算锁定
+                locked = true;
+                locked_sort = enemy.Sort;
+            }
             if (d2 > tower_r2) continue;                                      // 射程外不参与选择
-            if (fallback == -1 || d2 < fallback_d2){
+            const bool is_siege = (enemy.Sort == AT_STONE_THROWER);           // 投石车排最后
+            if (is_siege){
+                if (siege_fallback == -1 || d2 < siege_fallback_d2){
+                    siege_fallback = enemy.SN;
+                    siege_fallback_d2 = d2;
+                }
+            }else if (fallback == -1 || d2 < fallback_d2){
                 fallback = enemy.SN;
                 fallback_d2 = d2;
             }
             if (enemy.WorkObjectSN == priest_SN &&
                 (protect_priest != 1 || is_enemy_ranged(enemy))){
-                if (prime == -1 || d2 < prime_d2){
+                if (is_siege){
+                    if (siege_prime == -1 || d2 < siege_prime_d2){
+                        siege_prime = enemy.SN;
+                        siege_prime_d2 = d2;
+                    }
+                }else if (prime == -1 || d2 < prime_d2){
                     prime = enemy.SN;
                     prime_d2 = d2;
                 }
             }
         }
-        if (locked) continue;                                  // 瞄准的那个还在射程内 -> 不换、不重下
-        int target = (prime != -1) ? prime : fallback;         // 优先目标不在射程内 -> 退回最近敌人
+        // 瞄准的那个还在射程内 -> 不换、不重下；唯一例外：锁着投石车，而射程里有更该打的
+        if (locked && !(locked_sort == AT_STONE_THROWER && (prime != -1 || fallback != -1))) continue;
+        // 优先级：打祭司的敌人 > 射程内最近敌人 > 打祭司的投石车 > 最近投石车（投石车最弱）
+        int target = (prime != -1) ? prime
+            : (fallback != -1) ? fallback
+            : (siege_prime != -1) ? siege_prime
+            : siege_fallback;
         if (target != -1) ai.HumanAction(tower.SN, target);    // 新锁定/换目标（会自动撤销旧关系）
         else if (tower.Project != -1) ai.BuildingAction(tower.SN, 0);   // 目标已出射程 -> 撤销瞄准
     }
@@ -2118,24 +2497,25 @@ void defend(){
         if (army.Sort == AT_PRIEST) continue;
         if (army.NowState != HUMAN_STATE_IDLE) continue;
         int target = -1;
+        int siege_target = -1;                 // 投石车：最弱优先级（留给祭司转化）
         for (const tagArmy& enemy : info.enemy_armies){
             if (!is_restricted(enemy)) continue;   // 只打市镇中心 DEFEND_SEARCH_R 格以内的敌人
+            bool match = false;
             if (protect_priest == 1){
-                if (enemy.WorkObjectSN == priest_SN && is_enemy_ranged(enemy)){
-                    if (target == -1){
-                        target = enemy.SN;
-                    }
-                }
+                match = (enemy.WorkObjectSN == priest_SN && is_enemy_ranged(enemy));
             }else if (protect_priest == 2){
-                if (enemy.WorkObjectSN == priest_SN && target == -1){
-                    target = enemy.SN;
-                }
+                match = (enemy.WorkObjectSN == priest_SN);
             }else{
-                if (target == -1){
-                    target = enemy.SN;
-                }
+                match = true;
             }
+            if (!match) continue;
+            if (enemy.Sort == AT_STONE_THROWER){   // 投石车排最后：有别的目标就不打它
+                if (siege_target == -1) siege_target = enemy.SN;
+                continue;
+            }
+            if (target == -1) target = enemy.SN;
         }
+        if (target == -1) target = siege_target;   // 实在没别的目标，才打投石车
         if (target != -1) ai.HumanAction(army.SN, target);
     }
     // ③ 军队：视野里没有"够得着"的敌人（没有敌人，或敌人都在 DEFEND_SEARCH_R 之外）时围着祭司待命
@@ -2821,6 +3201,26 @@ void attack(){
     }
     if (leader == nullptr) leader = priest;
 
+    // 每帧先锁一次最终目标（看到敌方武器场就锁它，之后不再改）：
+    // 后面集结点、探针、推进、祭司转化都用同一套 scout_dd。
+    if (leader != nullptr) scout_lock(*leader);
+
+    // aim 换成武器场之后，集结点必须跟着重新基准一次：
+    // 集结点 = 最终 aim（武器场）往我方市镇中心方向退 RALLY_BACKOFF 格。
+    // 之后仍旧只允许"清空兵线 +1 格"地前移，不会来回改。
+    if (scout_dd_x >= 0 && (rally_target_x != scout_dd_x || rally_target_y != scout_dd_y)){
+        rally_x = -1;
+        rally_y = -1;
+        if (choose_rally_point()){
+            rally_advance_frame = -1;
+            probe_line_clear = false;       // 换了目标/集结线：兵线是否清空要重新由探针确认
+            skirmisher_sn = -1;             // 探针重新待命，按新目标出去探
+            skirmisher_done = false;
+            skirmisher_retreating = false;
+            attack_log_now("最终目标换成武器场：集结点重新基准，全队改到新集结线");
+        }
+    }
+
     static int aim_x = -1, aim_y = -1;
     if (aim_x < 0){
         aim_x = (center_x < 50) ? (MAP_L - 1) : 0;
@@ -2880,11 +3280,17 @@ void attack(){
         gathered = true;      // 已经放弃等待，直到真的聚齐再恢复
     }
 
+    // 看到敌方来兵（视野里靠近队长 BAIT_SIGHT_R 内）——不管队形齐不齐、有没有挨打，
+    // 这就是"来兵了"，该后撤骗兵。
+    const bool enemy_incoming = enemy_approaching(leader, BAIT_SIGHT_R);
+
     // ===== 兵线：这一条线没清空之前，集结点不变、也不往前压 =====
-    if (in_battle){
+    if (enemy_incoming){
         enemy_line_clear_frame = -1;
         if (!enemy_line_alive){
             enemy_line_alive = true;
+            probe_line_clear = false;      // 又看到兵线：探针那条"已清空"的结论作废
+            enemy_wave_cleared = false;    // 来了新兵线：之前"清空过"的结论作废
             attack_log_now("兵线出现：集结点保持不变，先把敌人骗到集结区再打");
         }
     }else if (enemy_line_alive){
@@ -2892,6 +3298,7 @@ void attack(){
             enemy_line_clear_frame = info.GameFrame;
         }else if ((info.GameFrame - enemy_line_clear_frame) * TimePerFrame >= LINE_CLEAR_MS){
             enemy_line_alive = false;
+            enemy_wave_cleared = true;     // 这一波确实打空了
             enemy_line_clear_frame = -1;
             rally_advance_frame = -1;          // 清空后重新计时，再把集结点往前挪
             skirmisher_sn = -1;                // 探针重新待命：下一波照样骗到集结区
@@ -2902,7 +3309,7 @@ void attack(){
     }
 
     // 兵线清空 + 队伍已经站在集结线上 -> 集结点朝敌营挪一小步，再骗下一波
-    if (assault_started && !enemy_line_alive && !in_battle && gathered &&
+    if (assault_started && !enemy_line_alive && !enemy_incoming && gathered &&
         leader != nullptr && rally_x >= 0 &&
         find_distance(leader->BlockDR, leader->BlockUR, rally_x, rally_y) <= COHESION_R){
         if (rally_advance_frame < 0){
@@ -2911,6 +3318,19 @@ void attack(){
             rally_advance_frame = info.GameFrame;
             advance_rally_point();
         }
+    }
+
+    // 集结等太久（很可能路被堵住、或者集结点在河对岸）：放弃原地集结，按现状推进，别死等
+    if (rally_waiting){
+        if (rally_begin_frame < 0){
+            rally_begin_frame = info.GameFrame;
+        }else if ((info.GameFrame - rally_begin_frame) * TimePerFrame > RALLY_WAIT_MS){
+            rally_waiting = false;
+            assault_started = true;
+            attack_log_now("集结超时（地形/拥堵卡住）：放弃原地集结，按现有位置推进");
+        }
+    }else{
+        rally_begin_frame = -1;      // 不在集结就清掉计时
     }
 
     if (rally_waiting) return;
@@ -2927,17 +3347,21 @@ void attack(){
                                  : QString("脱离接敌范围"));
     }
 
-    // 没集结好却已经在挨打：这一波先不硬打，往后退把敌人从营地里引出来（retreat_army）。
-    // 真正的"统一攻击"只在人齐了之后才开。
-    const bool bait_retreat = (in_battle && !gathered && army_under_attack());
+    // 能打的前提：敌人已经贴上来（队长 12 格内）而且我们人齐了。
+    const bool can_fight = (in_battle && gathered);
+    // 看到敌方来兵、但眼下打不了（没贴上或没齐）就立刻后撤——不管队形齐没齐、
+    // 有没有挨打、挂在哪个阶段。把敌人从营地里引到集结区，再统一打。
+    const bool bait_retreat = (assault_started && !can_fight && enemy_incoming);
     static bool logged_bait = false;
     if (bait_retreat != logged_bait){
         logged_bait = bait_retreat;
-        attack_log_now(bait_retreat ? QString("没成功集结就挨打：后撤骗兵，把敌人引出来")
-                                    : QString("骗兵结束，恢复推进/开打"));
+        attack_log_now(bait_retreat
+            ? QString("看到敌方来兵：立刻后撤到集结区，不恋战") +
+              (army_under_attack() ? QString("（已在挨打）") : QString(""))
+            : QString("骗兵结束，恢复推进/开打"));
     }
 
-    if (in_battle && gathered){
+    if (can_fight){
         static int focus_sn = -1;
         bool focus_ok = false;
         for (const tagArmy& enemy : info.enemy_armies){
@@ -2981,6 +3405,10 @@ void attack(){
 
     if (in_battle && gathered) focus_enemy_siege(leader);
 
+    // 兵线清空后：先安排近战兵去武器场边上的敌箭塔下扛伤，祭司再进去转化。
+    // 这一步放在祭司走位之前，祭司才能知道"塔有没有人扛住"。
+    tank_enemy_towers_for_priest(priest);
+
     // 祭司永远跟队伍走（不管剩多少血）：能转化就转化，没人可转化就吊在队长后面
     // 10 格，站住了再给附近残血的队友回血。
     if (priest && leader && leader != priest){
@@ -2989,21 +3417,32 @@ void attack(){
             int convert_target = -1;
             double best_score = 0;
             if (priest->ConvertCooldown <= 0){
-                for (const tagArmy& enemy : info.enemy_armies){
-                    if (enemy.Blood <= 0) continue;
-                    double dis = find_distance(priest->BlockDR, priest->BlockUR, enemy.BlockDR, enemy.BlockUR);
-                    // 投石车最优先：稍超出射程也先往它那边压，由引擎的"移动->转化"走进射程
-                    const bool siege = (enemy.Sort == AT_STONE_THROWER);
-                    const double reach = siege ? double(DIS_PRIEST) + 4.0 : double(DIS_PRIEST);
-                    if (dis > reach) continue;
-                    double score = -dis;
-                    if (siege)                            score += 10000.0;   // 优先转化对方投石车
-                    if (enemy.Sort == AT_PRIEST)          score += 500.0;      // 其次是对方的祭司
-                    if (enemy.WorkObjectSN == priest->SN) score += 100;
-                    if (is_enemy_ranged(enemy))           score += 30;
-                    if (convert_target == -1 || score > best_score){
-                        convert_target = enemy.SN;
-                        best_score = score;
+                // ① 最高优先：敌方武器场（本局胜利条件就是把它转化过来）
+                //    但必须等兵线清空、且边上箭塔有近战扛住（yard_convert_ready）才转化
+                const int yard_sn = yard_in_reach(priest);
+                if (yard_sn >= 0 && yard_convert_ready(priest)){
+                    convert_target = yard_sn;
+                    attack_log(LOG_PRIEST_CONVERT, "祭司转化敌方武器场: SN=" + QString::number(yard_sn));
+                }else if (yard_sn >= 0){
+                    attack_log(LOG_YARD_WAIT, "武器场已够得着，但兵线没清空/近战还没扛住箭塔：暂不转化");
+                }
+                if (convert_target == -1){
+                    for (const tagArmy& enemy : info.enemy_armies){
+                        if (enemy.Blood <= 0) continue;
+                        double dis = find_distance(priest->BlockDR, priest->BlockUR, enemy.BlockDR, enemy.BlockUR);
+                        // 投石车最优先：稍超出射程也先往它那边压，由引擎的"移动->转化"走进射程
+                        const bool siege = (enemy.Sort == AT_STONE_THROWER);
+                        const double reach = siege ? double(DIS_PRIEST) + 4.0 : double(DIS_PRIEST);
+                        if (dis > reach) continue;
+                        double score = -dis;
+                        if (siege)                            score += 10000.0;   // 优先转化对方投石车
+                        if (enemy.Sort == AT_PRIEST)          score += 500.0;      // 其次是对方的祭司
+                        if (enemy.WorkObjectSN == priest->SN) score += 100;
+                        if (is_enemy_ranged(enemy))           score += 30;
+                        if (convert_target == -1 || score > best_score){
+                            convert_target = enemy.SN;
+                            best_score = score;
+                        }
                     }
                 }
             }
@@ -3096,13 +3535,20 @@ void attack(){
     priest_priority_convert(priest);
     maintain_priest_guard(priest, leader);
 
-    // 没集结好又挨打：先往后退，把敌人从营地里骗出来，别在这儿一个一个送人头
+    // 看到敌方来兵但眼下打不了（没贴上/没齐）：立刻后撤到集结区，把敌人引出来再打
     if (bait_retreat){
+        // 敌人磨磨蹭蹭不肯进来：把探针重新放出去撩一下（大部队仍旧只守集结线）
+        if (skirmisher_done){
+            skirmisher_sn = -1;
+            skirmisher_done = false;
+            skirmisher_retreating = false;
+            attack_log_now("敌人不进来：重新派探针去撩");
+        }
         retreat_army(form_x, form_y);
         return;
     }
 
-    if (in_battle) pinpoint_enemy_siege(leader);
+    if (can_fight) pinpoint_enemy_siege(leader);
 
     // 打起来了也别让掉队的站着不动：把没跟上队形的人往锚点收（不打断正在动手的）
     if (!gathered) hold_formation(form_x, form_y, false);
@@ -3112,17 +3558,22 @@ void attack(){
     if (!stock_advance) return;
 
     bool in_assault = false;
+    // 拆家：只排除武器场（要留给祭司转化），其余敌建筑（含箭塔）都要清掉。
+    // 注意：兵线一旦清空（wave_cleared）就不再走这条路——直接奔武器场，
+    // 边上的箭塔交给近战兵扛着，祭司在后面转化（见 tank_enemy_towers_for_priest）。
     for (const tagBuilding& building : info.enemy_buildings){
+        if (building.Type == BUILDING_SIEGE) continue;        // 武器场要留给祭司转化，不能拆
         if (near_party(building.BlockDR, building.BlockUR)){
             in_assault = true;
             break;
         }
     }
-    if (in_assault){
+    if (in_assault && !wave_cleared()){
         pinpoint_enemy_siege(leader);
         static int focus_b = -1;
         bool focus_ok = false;
         for (const tagBuilding& b : info.enemy_buildings){
+            if (b.Type == BUILDING_SIEGE) continue;
             if (b.SN == focus_b && near_party(b.BlockDR, b.BlockUR)){
                 focus_ok = true;
                 break;
@@ -3134,6 +3585,7 @@ void attack(){
             int from_x = leader ? leader->BlockDR : center_x;
             int from_y = leader ? leader->BlockUR : center_y;
             for (const tagBuilding& b : info.enemy_buildings){
+                if (b.Type == BUILDING_SIEGE) continue;
                 if (!near_party(b.BlockDR, b.BlockUR)) continue;
                 double dis = find_distance(from_x, from_y, b.BlockDR, b.BlockUR);
                 if (focus_b == -1 || dis < best_dis){
@@ -3170,9 +3622,27 @@ void attack(){
         int goal_x = center_goal_x, goal_y = center_goal_y;
         // 还没压到敌营脚下时，终点就是"当前集结点那条线"——集结点只在清空兵线后前移，
         // 所以队伍是一级一级往前压，而不是一路直插敌营。
-        const bool rally_march = (rally_x >= 0 && rally_target_x >= 0 &&
+        // 例外：兵线已清空（probe_line_clear / enemy_wave_cleared）时不再一级一级挪，
+        // 直接扑最终目标（武器场），边上的箭塔交给近战扛。
+        const bool rally_march = (!wave_cleared() && !probe_line_clear &&
+            rally_x >= 0 && rally_target_x >= 0 &&
             find_distance(rally_x, rally_y, rally_target_x, rally_target_y) > RALLY_STOP_DIST);
+        // 只有兵线还没清空时，才顺手把挡路的敌建筑一间间清掉；
+        // 兵线一清空就直奔武器场（胜利条件），箭塔不再专门去拆。
+        int clear_sn = -1, clear_x = -1, clear_y = -1;
+        if (probe_line_clear && !wave_cleared() && !enemy_cleared()){
+            double best_d = 1e18;
+            for (const tagBuilding& b : info.enemy_buildings){
+                if (b.Type == BUILDING_SIEGE) continue;          // 武器场留给祭司转化
+                double d = find_distance(leader->BlockDR, leader->BlockUR, b.BlockDR, b.BlockUR);
+                if (clear_sn < 0 || d < best_d){
+                    clear_sn = b.SN; best_d = d;
+                    clear_x = b.BlockDR; clear_y = b.BlockUR;
+                }
+            }
+        }
         if (rally_march){ goal_x = rally_x; goal_y = rally_y; }
+        else if (clear_sn >= 0){ goal_x = clear_x; goal_y = clear_y; }   // 清场：一间一间拆
         else if (scout_dd_x >= 0){ goal_x = scout_dd_x; goal_y = scout_dd_y; }
         else if (scout_center_done){ goal_x = edge_goal_x; goal_y = edge_goal_y; }
 
@@ -3188,9 +3658,10 @@ void attack(){
         // 推进目标：目标点变了才打一条（地图中心 -> 敌方角落 -> 锁定的敌方目标）
         attack_log(LOG_GOAL, "推进目标: " +
                    (rally_march ? QString("集结点 ")
-                                : (scout_dd_x >= 0 ? QString("敌方目标 ")
-                                                   : (scout_center_done ? QString("敌方角落 ")
-                                                                        : QString("地图中心 ")))) +
+                                : (clear_sn >= 0 ? QString("清场建筑 ")
+                                                 : (scout_dd_x >= 0 ? QString("武器场/敌方目标 ")
+                                                                    : (scout_center_done ? QString("敌方角落 ")
+                                                                                         : QString("地图中心 "))))) +
                    QString::number(goal_x) + "," + QString::number(goal_y));
 
         if (gathered){
@@ -3563,6 +4034,13 @@ void manage(){
 }
 void UsrAI::processData()
 {
+    // 游戏已经结束：不再读写任何引擎/全局数据，安静等进程退出（见上面 usrAI_onGameOver）
+    if (g_usrAI_over) return;
+    // 第一次跑就把"游戏结束"广播挂上（只能在 UsrAI.cpp 里挂，所以从这儿挂）
+    if (!g_usrAI_hooked && g_mainWidget != nullptr){
+        g_usrAI_hooked = true;
+        g_mainWidget->GameOverBroadCast.subscribe(&usrAI_onGameOver);
+    }
     //DebugText(QString::number(center_x) + "," + QString::number(center_y));
     info = getInfo();
     mmap();
