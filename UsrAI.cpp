@@ -2104,7 +2104,6 @@ static void astar_gather_move(tagArmy& army, int gx, int gy){
 
 static bool gather_open_loop(){
     if (assault_started) return true;
-    if (!stock_advance) return false;
 
     int alive = 0;
     int gatherers = 0;
@@ -2170,16 +2169,17 @@ static bool gather_open_loop(){
                    QString::number(gatherers) + " 人，在路上 " + QString::number(moving_count) + "）");
     }
 
-    if (near_count >= required){
+    // 预备集结区集齐 + 仓库科技升完（= 可以进攻）才切第二段；否则就在预备区待命。
+    if (near_count >= required && stock_advance){
         assault_started = true;
         last_pct = -1;
         // 待命线 -> 进攻线：按 RALLY_BACKOFF 重算一次集结点，全队从这里开始往前压。
         rally_x = -1; rally_y = -1;
         if (choose_rally_point()){
             rally_advance_frame = -1;
-            attack_log(LOG_READY, "集结完成：集结点切到进攻线，转入开环推进/统一进攻");
+            attack_log(LOG_READY, "预备集结完成 + 可以进攻：集结点切到进攻线，转入开环推进/统一进攻");
         }else{
-            attack_log(LOG_READY, "集结完成，转入开环推进/统一进攻");
+            attack_log(LOG_READY, "预备集结完成 + 可以进攻，转入开环推进/统一进攻");
         }
         return true;
     }
@@ -3922,8 +3922,9 @@ void attack(){
     }
 
     bool rally_waiting = false;
-    if (stock_advance && (int)info.armies.size() >= ASSAULT_MIN_ARMY &&
-        last_enemy_contact_x >= 0){
+    // 人口到 50（attack() 才会被调）就先往"预备集结区"集合，不再等仓库科技——
+    // 这样兵在家门口就攒好，省掉"先跑出去再被拉回来"的运输时间。
+    if ((int)info.armies.size() >= ASSAULT_MIN_ARMY && last_enemy_contact_x >= 0){
         rally_waiting = !gather_open_loop() && !assault_started;
     }
 
@@ -4006,8 +4007,9 @@ void attack(){
 
     // 兵线清空后的"集结区前进"改成开环：由下面的进攻状态机统一处理（要求 3）。
 
-    // 集结等太久（很可能路被堵住、或者集结点在河对岸）：放弃原地集结，按现状推进，别死等
-    if (rally_waiting){
+    // 集结等太久（很可能路被堵住、或者集结点在河对岸）：放弃原地集结，按现状推进，别死等。
+    // 注意：还在等仓库科技（!stock_advance）时不算"卡住"——那是故意在预备集结区待命。
+    if (rally_waiting && stock_advance){
         if (rally_begin_frame < 0){
             rally_begin_frame = info.GameFrame;
         }else if ((info.GameFrame - rally_begin_frame) * TimePerFrame > RALLY_WAIT_MS){
