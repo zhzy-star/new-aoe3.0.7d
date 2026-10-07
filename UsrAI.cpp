@@ -4085,28 +4085,27 @@ void attack(){
         attack_phase = AP_ADVANCE;                  // 打完/敌人走了 -> 继续推进
     }
 
-    // 我方兵力太少（< 6 个参战兵）：集结点退回 RALLY_BACKOFF 那条线，别再往前压。
+    // 我方兵力（活着的参战兵，不含祭司）——太少就不往前压了。
+    int alive_combat = 0;
+    for (const tagArmy& a : info.armies){
+        if (a.Blood <= 0 || a.Sort == AT_PRIEST) continue;
+        alive_combat++;
+    }
+    // 兵力太少（< 6）：集结点退回 RALLY_BACKOFF 那条线，而且不再往前挪。
     // 只在"已经压出去了"的时候退回一次，避免每帧重选。
-    {
-        int alive_combat = 0;
-        for (const tagArmy& a : info.armies){
-            if (a.Blood <= 0 || a.Sort == AT_PRIEST) continue;
-            alive_combat++;
-        }
-        if (alive_combat < 6 && rally_x >= 0 && rally_target_x >= 0 &&
-            find_distance(rally_x, rally_y, rally_target_x, rally_target_y) > double(RALLY_BACKOFF) + 2.0){
-            rally_x = -1; rally_y = -1;
-            if (choose_rally_point()){
-                rally_advance_frame = -1;
-                attack_log_now("我方不足 6 人：集结点退回 RALLY_BACKOFF（" +
-                               QString::number(RALLY_BACKOFF) + " 格）那条线，暂不推进");
-            }
+    if (alive_combat < 6 && rally_x >= 0 && rally_target_x >= 0 &&
+        find_distance(rally_x, rally_y, rally_target_x, rally_target_y) > double(RALLY_BACKOFF) + 2.0){
+        rally_x = -1; rally_y = -1;
+        if (choose_rally_point()){
+            rally_advance_frame = -1;
+            attack_log_now("我方不足 6 人：集结点退回 RALLY_BACKOFF（" +
+                           QString::number(RALLY_BACKOFF) + " 格）那条线，暂不推进");
         }
     }
 
     // ② 集结区前进（开环）：挪一格集结点 -> 全队各走自己的落点。
     // 这里不 return：后面的 run_skirmisher 还要照常驱动探针，别把它一起吞掉。
-    if (assault_started && attack_phase == AP_ADVANCE &&
+    if (assault_started && attack_phase == AP_ADVANCE && alive_combat >= 6 &&
         !enemy_line_alive && !enemy_incoming && army_massed() &&
         leader != nullptr && rally_x >= 0 &&
         army_in_position(rally_x, rally_y, true)){
