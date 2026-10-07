@@ -2745,6 +2745,25 @@ static bool priest_flee_target(const tagArmy* priest, int& out_x, int& out_y){
     if (priest == nullptr) return false;
     int ex = -1, ey = -1; double ed = 1e18;
     const bool has_foe = nearest_enemy_xy(priest->BlockDR, priest->BlockUR, ex, ey, ed);
+    // ⓪ 最高优先：被箭塔够到了 -> 直接退到那座塔的射程外一点（其他兵继续在塔下扛伤）。
+    {
+        double best_d = 1e18; int tx = -1, ty = -1;
+        for (const tagBuilding& b : info.enemy_buildings){
+            if (b.Type != BUILDING_ARROWTOWER) continue;
+            const double d = find_distance(priest->BlockDR, priest->BlockUR, b.BlockDR, b.BlockUR);
+            if (d < best_d){ best_d = d; tx = b.BlockDR; ty = b.BlockUR; }
+        }
+        const double out_r = double(DIS_ARROWTOWER) + 3.0;   // 塔射程外再留一点余量
+        if (tx >= 0 && best_d <= out_r + 1.0){
+            double bx = double(priest->BlockDR - tx), by = double(priest->BlockUR - ty);
+            double bl = sqrt(bx * bx + by * by);
+            if (bl < 0.001){ bx = 1.0; by = 0.0; bl = 1.0; }
+            const int ox = safe(tx + int(bx / bl * out_r + (bx >= 0 ? 0.5 : -0.5)));
+            const int oy = safe(ty + int(by / bl * out_r + (by >= 0 ? 0.5 : -0.5)));
+            int sx, sy;
+            if (find_standable(ox, oy, sx, sy, 0, 6)){ out_x = sx; out_y = sy; return true; }
+        }
+    }
     // ① 集结点：离敌人比现在更远 + 现在还站得住（find_standable 会顺手就近挪到合法格）
     if (rally_x >= 0 && rally_y >= 0){
         if (!has_foe || find_distance(rally_x, rally_y, ex, ey) > ed){
@@ -2875,15 +2894,12 @@ static bool yard_towers_covered(const tagArmy* priest, int yard_x, int yard_y){
 // 祭司现在能不能安全转化武器场：兵线已清空，且威胁武器场的箭塔都有近战扛着
 // （没塔则直接安全）。等近战到位最多等 PRIEST_WAIT_TOWER_MS，超时就硬上，防卡死。
 static bool yard_convert_ready(const tagArmy* priest){
-    if (!wave_cleared()) return false;                       // 兵线没清空 -> 不许转化
+    (void)priest;
     int yx = -1, yy = -1;
     if (enemy_siege_yard(&yx, &yy) < 0) return false;        // 还没看到武器场
-    if (yard_towers_covered(priest, yx, yy)){
-        priest_wait_tower_frame = -1;
-        return true;
-    }
-    if (priest_wait_tower_frame < 0) priest_wait_tower_frame = info.GameFrame;
-    return (info.GameFrame - priest_wait_tower_frame) * TimePerFrame > PRIEST_WAIT_TOWER_MS;
+    // 直接转化：不再等"兵线清空 + 近战把塔全扛住"。祭司挨打就由 priest_survive_step
+    // 把它拉出箭塔射程，其他单位继续扛塔（见 priest_flee_target）。
+    return true;
 }
 
 // 每帧把近战兵分配到武器场边上的敌箭塔下扛伤：返回"该扛的都扛住了"。
@@ -2930,27 +2946,8 @@ static bool tank_enemy_towers_for_priest(tagArmy* priest){
         }
     }
 
-    // 已经贴在塔下但掉血太多的：撤到祭司身后（塔够不着的位置），换血厚的顶上，
-    // 这样几波伤害由不同近战"分别扛"，不会一个人被磨死。
-    for (tagArmy& army : info.armies){
-        if (army.Blood <= 0 || !is_melee_sort(army.Sort) || army.MaxBlood <= 0) continue;
-        if (double(army.Blood) / double(army.MaxBlood) >= TANK_RETREAT_HP) continue;
-        double d_tower = 1e9;
-        for (int t = 0; t < tn; t++){
-            const double d = find_distance(army.BlockDR, army.BlockUR, t_x[t], t_y[t]);
-            if (d < d_tower) d_tower = d;
-        }
-        if (d_tower > 6.0) continue;                               // 没在扛塔就不用撤
-        if (priest == nullptr || priest->Blood <= 0) continue;
-        double bx = double(priest->BlockDR) - double(army.BlockDR);
-        double by = double(priest->BlockUR) - double(army.BlockUR);
-        double blen = sqrt(bx * bx + by * by);
-        if (blen < 0.001){ bx = 1.0; by = 0.0; blen = 1.0; }
-        int rx = safe(priest->BlockDR + int(bx / blen * 3.0 + (bx >= 0 ? 0.5 : -0.5)));
-        int ry = safe(priest->BlockUR + int(by / blen * 3.0 + (by >= 0 ? 0.5 : -0.5)));
-        if (!can_pass(rx, ry)) continue;
-        open_loop_move_to(army, rx, ry, false);   // 开环：撤到祭司身后，目标不变就不重发
-    }
+    // 残血近战不再"撤下来换人"了：建筑推进阶段要的是猛推——大家都钉在塔下扛，
+    // 谁掉血也不退（祭司受伤才退，且只退到塔射程外，见 priest_flee_target）。
 
     return yard_towers_covered(priest, yard_x, yard_y);
 }
@@ -4433,37 +4430,30 @@ void attack(){
     if (!stock_advance) return;
 
     // ===== 只剩敌建筑：猛推硬拆（和后撤/勾引分开）=====
-    // 没有活着的敌兵、只差建筑时：全队往前压，优先拆箭塔，扛着塔的伤害打；
-    // 武器场除外（留给祭司转化，转化=胜利）。目标定下来就不换，直到它没了。
+    // 没有活着的敌兵、只差建筑时：立刻把兵力摊开，同时打各座箭塔（箭塔优先，其余建筑其次），
+    // 扛着塔的伤害硬打；武器场除外（留给祭司直接转化）。
     if (assault_started && only_buildings){
-        static int siege_only_sn = -1;
-        bool still = false;
+        std::vector<int> tgts;
         for (const tagBuilding& b : info.enemy_buildings){
-            if (b.SN == siege_only_sn){ still = true; break; }
+            if (b.Type == BUILDING_ARROWTOWER) tgts.push_back(b.SN);   // 箭塔优先
         }
-        if (!still){
-            siege_only_sn = -1;
-            double best = 1e18;
-            const int fx = leader ? leader->BlockDR : center_x;
-            const int fy = leader ? leader->BlockUR : center_y;
-            for (const tagBuilding& b : info.enemy_buildings){
-                if (b.Type == BUILDING_SIEGE) continue;              // 武器场留给祭司
-                const double d = find_distance(fx, fy, b.BlockDR, b.BlockUR);
-                const double score = (b.Type == BUILDING_ARROWTOWER) ? d - 1000.0 : d;  // 箭塔优先
-                if (siege_only_sn < 0 || score < best){ best = score; siege_only_sn = b.SN; }
-            }
+        for (const tagBuilding& b : info.enemy_buildings){
+            if (b.Type == BUILDING_SIEGE || b.Type == BUILDING_ARROWTOWER) continue;
+            tgts.push_back(b.SN);                                       // 其余建筑其次
         }
-        if (siege_only_sn >= 0){
-            static int logged_only_b = -1;
-            if (logged_only_b != siege_only_sn){
-                logged_only_b = siege_only_sn;
-                attack_log_now("只剩敌建筑：猛推拆家，集火 SN=" + QString::number(siege_only_sn));
+        if (!tgts.empty()){
+            static int logged_n = -1;
+            if (logged_n != (int)tgts.size()){
+                logged_n = (int)tgts.size();
+                attack_log_now("只剩敌建筑：分散兵力拆家，目标数=" + QString::number((int)tgts.size()));
             }
+            int idx = 0;
             for (tagArmy& army : info.armies){
                 if (army.Blood <= 0) continue;
-                if (army.Sort == AT_PRIEST) continue;                 // 祭司继续转化/治疗
-                if (army.NowState != HUMAN_STATE_IDLE) continue;      // 正在打/走的别打断
-                ai.HumanAction(army.SN, siege_only_sn);               // 扛着塔伤往前打
+                if (army.Sort == AT_PRIEST) continue;                   // 祭司继续转化/治疗
+                if (army.NowState != HUMAN_STATE_IDLE) continue;        // 正在打/走的别打断
+                ai.HumanAction(army.SN, tgts[idx % (int)tgts.size()]);  // 摊到各座塔/建筑上
+                idx++;
             }
             return;      // 这一帧专心拆家
         }

@@ -2332,8 +2332,9 @@ static bool HasPlayerPriestBeforeDisappear(Player* p)
 bool MainWidget::isLoss()
 {
     //失败条件(任一满足即失败)：
-    //1.游戏时长耗尽(时长上限由 config.json 的 GAME_LOSE_SEC 配置，当前为30分钟)
-    if (sel->getSecend() >= GAME_LOSE_SEC) return true;
+    //1.游戏时长耗尽(时长上限由 config.json 的 GAME_LOSE_SEC 配置，单位：游戏秒)
+    //   GAME_LOSE_SEC <= 0 时不做超时判负（只影响这一条，其余失败/胜利条件不变）
+    if (GAME_LOSE_SEC > 0 && sel->getSecend() >= GAME_LOSE_SEC) return true;
 
     //查看当前是否拥有存活的巫师英雄(祭司)与市镇中心
     Player* currentPlayer = player[NOWPLAYERREPRESENT];
