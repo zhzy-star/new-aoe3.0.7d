@@ -84,6 +84,7 @@ static int retreat_x = -1, retreat_y = -1;      // 开环后撤的落点
 // 前进/接敌之后，一旦"看到兵线 + 有参战兵受伤"：近战兵后撤 LURE_RETREAT_STEP 格诱敌，
 // 远程兵种（含投石车）不跟着退、一直进攻。
 static const int LURE_RETREAT_STEP   = 2;       // 勾引后撤：近战往后撤几格
+static const double LURE_MELEE_RATIO = 0.75;    // 只派这么多比例的近战去勾引，其余近战继续进攻
 static const int LURE_COOLDOWN_MS    = 400;    // 两次勾引之间至少隔这么久
 static const int LURE_HURT_WINDOW_MS = 200;    // 这么久内有人掉过血才算"受伤"
 static int    lure_frame          = -100000;    // 上一次勾引的帧
@@ -2504,12 +2505,17 @@ static void priest_priority_convert(tagArmy* priest){
 static int defend_frame_no = -1;
 static const double SIEGE_CONVERT_BONUS = 1000.0;
 
+// 敌箭塔是不是正瞄着祭司（实现在下面，priest_guard 也要用，先声明）
+static int priest_tower_locking(const tagArmy* priest);
+
 // 祭司统一处理（defend / dodge / attack 都走这里，不造新塔，只靠自己走位）：
 //   ① 射程内有敌人且不在休整期 -> 优先转化；防守时投石车（攻城武器）排最前，
 //      略超出射程（最多 4 格）也先往它那边压，由引擎的"移动->攻击"阶段走进射程；
-//   ② 否则躲到"敌人 -> 箭塔 -> 祭司"一条线上（箭塔身后 3 格）；
+//   ② 被瞄准了（敌人 WorkObjectSN 指着祭司 / 敌箭塔 Project 指着祭司）：先沿着
+//      "射手 -> 祭司"的方向往外退，退到它的射程之外，但落脚点必须仍在我方箭塔射程圈里；
+//   ③ 不然就躲到"敌人 -> 箭塔 -> 祭司"一条线上（箭塔身后 3 格）；
 //      箭塔全没了就回市镇中心；没敌人就回两塔之间的家；
-//   ③ 站到位后再给身边残血的队友回血。
+//   ④ 站到位后再给身边残血的队友回血。
 void priest_guard(){
     tagArmy* priest = nullptr;
     for (tagArmy& army : info.armies){
@@ -2577,7 +2583,74 @@ void priest_guard(){
         foe_n++;
     }
 
-    // ③ 站位点
+    // ③ 被瞄准就先"往射程外躲"，但脚不能跑出我方箭塔的保护圈：
+    //    谁正瞄着祭司（敌人 WorkObjectSN == 祭司；敌箭塔 Project == 祭司）就躲谁——
+    //    只要还处在它的射程威胁里（距离 < 射程 + 1），就沿"射手 -> 祭司"的延长线
+    //    往外走，退到射程 + 2.5 格；已经退到射程外的就交给 ④ 的常规站位，免得来回抖。
+    //    落脚点必须能站，而且还要 in_tower_cover（还没造塔时不受限）。
+    {
+        // 找"最够得着祭司"的那个瞄着他的射手
+        int aim_x = -1, aim_y = -1;
+        double aim_r = 0.0, aim_d = 0.0;
+        double worst_margin = 1e18;                  // 距离 - 射程，越小越危险
+        for (const tagArmy& enemy : info.enemy_armies){
+            if (enemy.Blood <= 0) continue;
+            if (enemy.WorkObjectSN != priest->SN) continue;      // 没瞄着祭司的不算
+            const double d = find_distance(priest->BlockDR, priest->BlockUR,
+                                           enemy.BlockDR, enemy.BlockUR);
+            const double r = enemy_range_blocks(enemy.Sort);     // 近战按 1 格算
+            if (d - r < worst_margin){
+                worst_margin = d - r;
+                aim_x = enemy.BlockDR; aim_y = enemy.BlockUR;
+                aim_r = r; aim_d = d;
+            }
+        }
+        const int lock_sn = priest_tower_locking(priest);        // 敌箭塔正瞄着祭司？
+        if (lock_sn >= 0){
+            for (const tagBuilding& b : info.enemy_buildings){
+                if (b.SN != lock_sn) continue;
+                const int cx = b.BlockDR + 1, cy = b.BlockUR + 1;   // 2x2 塔的中心
+                const double d = find_distance(priest->BlockDR, priest->BlockUR, cx, cy);
+                const double r = double(DIS_ARROWTOWER);
+                if (d - r < worst_margin){
+                    worst_margin = d - r;
+                    aim_x = cx; aim_y = cy;
+                    aim_r = r; aim_d = d;
+                }
+                break;
+            }
+        }
+        if (aim_x >= 0 && worst_margin < 1.0){       // 还处在射程威胁里才往外退
+            // 后退方向 = 射手 -> 祭司；两点重合就随便挑一个方向
+            double dx = double(priest->BlockDR - aim_x), dy = double(priest->BlockUR - aim_y);
+            double len = sqrt(dx * dx + dy * dy);
+            if (len < 0.001){ dx = 0.0; dy = 1.0; len = 1.0; }
+            dx /= len; dy /= len;
+
+            // 目标：退到射手射程 + 2.5 格（已经在射程边上的，至少再往外挪 1 格）
+            const double want = aim_r + 2.5;
+            int bx = -1, by = -1;
+            for (double d = want; d >= aim_d + 1.0 - 1e-6; d -= 1.0){
+                const int tx = safe(aim_x + int(dx * d + (dx >= 0 ? 0.5 : -0.5)));
+                const int ty = safe(aim_y + int(dy * d + (dy >= 0 ? 0.5 : -0.5)));
+                int sx, sy;
+                if (!find_standable(tx, ty, sx, sy, 1, 2)) continue;
+                if (!in_tower_cover(sx, sy, (int)double(DIS_ARROWTOWER) - 1)) continue;   // 必须还在塔圈里
+                if (find_distance(sx, sy, aim_x, aim_y) - aim_r < worst_margin) continue;  // 别越挪越危险
+                bx = sx; by = sy;
+                break;
+            }
+            if (bx >= 0 && find_distance(priest->BlockDR, priest->BlockUR, bx, by) > 1.5){
+                ai.HumanMove(priest->SN, (bx + 0.5) * BLOCKSIDELENGTH,
+                             (by + 0.5) * BLOCKSIDELENGTH);
+                attack_log(LOG_PRIEST_MODE, "祭司被瞄准：沿射程反方向退，落脚点仍在箭塔圈内 " +
+                           QString::number(bx) + "," + QString::number(by));
+                return;
+            }
+        }
+    }
+
+    // ④ 站位点
     int hx = -1, hy = -1;
     if (foe_n == 0){
         hx = safe_x; hy = safe_y;                  // 没敌人：待在家（两塔之间安全点）
@@ -2657,7 +2730,7 @@ void priest_guard(){
         if (hx < 0){ hx = center_x; hy = center_y; }       // 实在没地方站就回市镇中心
     }
 
-    // ④ 没到位先走位；到位后，只有"脱战"（身边没有敌人威胁）才回血
+    // ⑤ 没到位先走位；到位后，只有"脱战"（身边没有敌人威胁）才回血
     if (find_distance(priest->BlockDR, priest->BlockUR, hx, hy) > 2){
         ai.HumanMove(priest->SN, (hx + 0.5) * 35.5, (hy + 0.5) * 35.5);
         return;
@@ -4147,28 +4220,59 @@ void attack(){
     if (enter_lure){
         int ex = -1, ey = -1;
         nearest_visible_enemy(leader, ex, ey);
-        int sent = 0;
-        for (tagArmy& army : info.armies){
+        // 先数活着的近战（不含祭司），只派其中约 LURE_MELEE_RATIO（四分之三）去勾引
+        int melee_n = 0;
+        for (const tagArmy& army : info.armies){
             if (army.Blood <= 0) continue;
             if (army.Sort == AT_PRIEST) continue;
-            if (!is_melee_sort(army.Sort)) continue;    // 只派近战去勾引，远程/投石车继续打
-            // 退点：从自己位置朝"背离最近敌人"方向退 LURE_RETREAT_STEP 格
-            double bx, by;
-            if (ex >= 0){ bx = double(army.BlockDR - ex); by = double(army.BlockUR - ey); }
-            else        { bx = double(center_x - army.BlockDR); by = double(center_y - army.BlockUR); }
-            double len = sqrt(bx * bx + by * by);
-            if (len < 0.001){ bx = 1.0; by = 0.0; len = 1.0; }
-            const int rx = safe(army.BlockDR + int(bx / len * LURE_RETREAT_STEP + (bx >= 0 ? 0.5 : -0.5)));
-            const int ry = safe(army.BlockUR + int(by / len * LURE_RETREAT_STEP + (by >= 0 ? 0.5 : -0.5)));
-            int sx = rx, sy = ry;
-            if (!find_standable(rx, ry, sx, sy, 0, 6)){ sx = rx; sy = ry; }
-            open_loop_move_to(army, sx, sy, false);     // 只近战退，远程不动
-            sent++;
+            if (!is_melee_sort(army.Sort)) continue;
+            melee_n++;
+        }
+        int want = int(melee_n * LURE_MELEE_RATIO + 0.999);     // 向上取整
+        if (want < 1) want = 1;
+        if (want > melee_n) want = melee_n;
+        // 挑"离敌人最近"的前 want 个近战当诱饵（剩下的近战留在原地进攻）
+        std::vector<int> picked;
+        for (int k = 0; k < want; k++){
+            int best = -1; double best_d = 1e18;
+            for (const tagArmy& army : info.armies){
+                if (army.Blood <= 0) continue;
+                if (army.Sort == AT_PRIEST) continue;
+                if (!is_melee_sort(army.Sort)) continue;
+                bool dup = false;
+                for (size_t j = 0; j < picked.size(); j++) if (picked[j] == army.SN){ dup = true; break; }
+                if (dup) continue;
+                const double d = (ex >= 0)
+                    ? find_distance(army.BlockDR, army.BlockUR, ex, ey)
+                    : find_distance(army.BlockDR, army.BlockUR, center_x, center_y);
+                if (best < 0 || d < best_d){ best = army.SN; best_d = d; }
+            }
+            if (best < 0) break;
+            picked.push_back(best);
+        }
+        int sent = 0;
+        for (size_t k = 0; k < picked.size(); k++){
+            for (tagArmy& army : info.armies){
+                if (army.SN != picked[k] || army.Blood <= 0) continue;
+                // 退点：从自己位置朝"背离最近敌人"方向退 LURE_RETREAT_STEP 格
+                double bx, by;
+                if (ex >= 0){ bx = double(army.BlockDR - ex); by = double(army.BlockUR - ey); }
+                else        { bx = double(center_x - army.BlockDR); by = double(center_y - army.BlockUR); }
+                double len = sqrt(bx * bx + by * by);
+                if (len < 0.001){ bx = 1.0; by = 0.0; len = 1.0; }
+                const int rx = safe(army.BlockDR + int(bx / len * LURE_RETREAT_STEP + (bx >= 0 ? 0.5 : -0.5)));
+                const int ry = safe(army.BlockUR + int(by / len * LURE_RETREAT_STEP + (by >= 0 ? 0.5 : -0.5)));
+                int sx = rx, sy = ry;
+                if (!find_standable(rx, ry, sx, sy, 0, 6)){ sx = rx; sy = ry; }
+                open_loop_move_to(army, sx, sy, false);     // 只有这 3/4 近战退，其余不动
+                sent++;
+                break;
+            }
         }
         if (sent > 0){
             lure_frame = info.GameFrame;
-            attack_log_now("勾引(近战)：派 " + QString::number(sent) + " 个近战后撤 " +
-                           QString::number(LURE_RETREAT_STEP) + " 格诱敌，远程继续进攻");
+            attack_log_now("勾引(近战3/4)：派 " + QString::number(sent) + "/" + QString::number(melee_n) +
+                           " 个近战后撤 " + QString::number(LURE_RETREAT_STEP) + " 格诱敌，其余继续进攻");
         }
     }
 
