@@ -49,7 +49,7 @@ static const int RALLY_SEARCH_R = 12;      // 集结点前移的搜索半径上�
 static const int RALLY_STOP_DIST = 6;     // 集结点最多压到离敌营这么近，再近就直接打营
 static const int LINE_CLEAR_MS = 600;    // 连续这么久不接敌，才算这条兵线清空了
 static const int RALLY_ADVANCE_MS = 400; // 清空之后，每这么久把集结点往前挪一步
-static const int RALLY_WAIT_MS = 3000;   // 集结最多等这么久，再等不出来就按现状推进（防卡死）
+static const int RALLY_WAIT_MS = 2000;   // 集结最多等这么久，再等不出来就按现状推进（防卡死）
 static const double BAIT_SIGHT_R = 16.0;  // 队长这个范围内看到敌兵 = "来兵了"，立刻后撤
 static const double PROBE_ARRIVE_R = 4.0; // 探针走到离目标这么近，就算"摸到武器场了"
 static bool probe_line_clear = false;     // 探针一路摸到武器场、全程没遇到兵线 -> 兵线清空
@@ -1158,7 +1158,7 @@ static bool find_standable(int x, int y, int& out_x, int& out_y, int margin = 2,
 // ===== 进攻队形：等"人差不多齐、位置差不多"再打 =====
 // 队形半径（格）：战斗单位大多聚到锚点这么近，才算人齐了。
 static const double COHESION_R = 20.0;
-static const double COHESION_RATIO = 0.4;      // 至少这么多人靠拢才算齐
+static const double COHESION_RATIO = 0.35;      // 至少这么多人靠拢才算齐
 static const int REGROUP_WAIT_MS = 4000;      // 收拢最长等这么久（有人卡死时的兜底）
 static int regroup_begin_frame = -1;           // 这一轮"没齐"是从哪一帧开始的
 static bool regroup_giveup = false;            // 等太久就按现状推进，直到真的聚齐再恢复
@@ -2799,8 +2799,9 @@ static int priest_attacker(const tagArmy* priest){
 }
 
 static const int PRIEST_HURT_HOLD_MS = 1200;   // 掉血后这么久内都算"危险"：先走，别回去转化
-static const int PRIEST_LOW_HP_PCT = 50;       // 血量低于这个百分比：清兵线时只在队伍后面待着
-static const int PRIEST_REAR_LOW_HP = 10;      // 低血时吊在队长后面几格（平时是 5 格）
+static const int PRIEST_LOW_HP_PCT = 40;       // 血量低于这个百分比：不再主动往前，只待在队伍最后方
+static const int PRIEST_REAR_LOW_HP = 10;      // （保留）低血时吊在队长后面几格（平时是 5 格）
+static const int PRIEST_BACK_OF_ARMY = 6;      // 有兵线时退到"队伍最后方"：比最靠后的队友再往后几格
 
 // 有没有敌箭塔正瞄着祭司。引擎对箭塔保留了 Project（当前攻击目标 SN，见 tagBuilding::toEnemy），
 // 所以这里能精确知道"塔在打谁"——不用再靠"谁离塔近"去猜。
@@ -2814,9 +2815,21 @@ static int priest_tower_locking(const tagArmy* priest){
     return -1;
 }
 
+// 祭司此刻是不是正在转化敌方武器场（WorkObjectSN 就是那座武器场）。
+static bool priest_converting_yard(const tagArmy* priest){
+    if (priest == nullptr || priest->WorkObjectSN < 0) return false;
+    for (const tagBuilding& b : info.enemy_buildings){
+        if (b.SN == priest->WorkObjectSN && b.Type == BUILDING_SIEGE) return true;
+    }
+    return false;
+}
+
 // 祭司是不是处在危险里：被敌箭塔瞄着、刚掉过血、敌人正瞄着他、或敌人贴得太近。
 static bool priest_in_danger(const tagArmy* priest){
     if (priest == nullptr || priest->Blood <= 0) return false;
+    // 只有"正在转化武器场"时才把"又出现兵线"当危险（在中途被打断 -> 立刻中止、撤到队伍最后）；
+    // 平时有兵线并不算危险，祭司照样能治疗/转化射程内的敌人——否则它就永远不转化了。
+    if (enemy_line_alive && priest_converting_yard(priest)) return true;
     if (priest_tower_locking(priest) >= 0) return true;          // 敌箭塔正瞄着它
     if ((info.GameFrame - priest_hurt_frame) * TimePerFrame <= PRIEST_HURT_HOLD_MS) return true;  // 最近掉过血
     for (const tagArmy& enemy : info.enemy_armies){
@@ -2832,10 +2845,45 @@ static bool priest_in_danger(const tagArmy* priest){
 // 集结点没有 / 不够远，就朝"远离最近敌人、偏向我方市镇中心"的方向退 STEP 格。
 // 不管走哪条，落脚点都必须按地图校验过（海洋、建筑、资源都不能站）——集结点是当初
 // 选出来时合法的，但地图会变（我方又盖了房、敌建筑刚进视野），所以这里重新过一遍。
+// "队伍最后方"的落点：找离敌人最远的己方单位（不含祭司），再往它背后挪 PRIEST_BACK_OF_ARMY 格；
+// 没敌人就往市中心方向退。返回 false = 没有队友可用 / 没有合法落点。
+static bool priest_rear_point(const tagArmy* priest, int& out_x, int& out_y){
+    int ex = -1, ey = -1; double ed = 1e18;
+    const bool has_foe = nearest_enemy_xy(priest ? priest->BlockDR : center_x,
+                                          priest ? priest->BlockUR : center_y, ex, ey, ed);
+    int rx = -1, ry = -1; double rd = -1;
+    for (const tagArmy& a : info.armies){
+        if (a.Blood <= 0 || a.Sort == AT_PRIEST) continue;
+        if (priest != nullptr && a.SN == priest->SN) continue;
+        const double d = has_foe ? find_distance(a.BlockDR, a.BlockUR, ex, ey)
+                                 : find_distance(a.BlockDR, a.BlockUR, center_x, center_y);
+        if (d > rd){ rd = d; rx = a.BlockDR; ry = a.BlockUR; }
+    }
+    if (rx < 0) return false;
+    double bx, by;
+    if (has_foe){ bx = double(rx - ex); by = double(ry - ey); }        // 继续背对敌人
+    else        { bx = double(center_x - rx); by = double(center_y - ry); }
+    double bl = sqrt(bx * bx + by * by);
+    if (bl < 0.001){ bx = 1.0; by = 0.0; bl = 1.0; }
+    const int tx = safe(rx + int(bx / bl * PRIEST_BACK_OF_ARMY + (bx >= 0 ? 0.5 : -0.5)));
+    const int ty = safe(ry + int(by / bl * PRIEST_BACK_OF_ARMY + (by >= 0 ? 0.5 : -0.5)));
+    int sx, sy;
+    if (find_standable(tx, ty, sx, sy, 0, 6)){ out_x = sx; out_y = sy; return true; }
+    if (find_standable(rx, ry, sx, sy, 0, 4)){ out_x = sx; out_y = sy; return true; }  // 退无可退就贴着队友
+    return false;
+}
+
 static bool priest_flee_target(const tagArmy* priest, int& out_x, int& out_y){
     if (priest == nullptr) return false;
     int ex = -1, ey = -1; double ed = 1e18;
     const bool has_foe = nearest_enemy_xy(priest->BlockDR, priest->BlockUR, ex, ey, ed);
+    // ⓪ 有兵线 / 低血：退到"队伍最后方"（躲到最靠后的队友背后）
+    const bool low_hp = (priest->MaxBlood > 0 &&
+                         priest->Blood * 100 < priest->MaxBlood * PRIEST_LOW_HP_PCT);
+    if (enemy_line_alive || low_hp){
+        int sx, sy;
+        if (priest_rear_point(priest, sx, sy)){ out_x = sx; out_y = sy; return true; }
+    }
     // ⓪ 最高优先：被箭塔够到了 -> 直接退到那座塔的射程外一点（其他兵继续在塔下扛伤）。
     {
         double best_d = 1e18; int tx = -1, ty = -1;
@@ -4365,12 +4413,10 @@ void attack(){
     // 撤的时候本帧就不让它转化/治疗/跟队了。
     priest_fleeing = priest_survive_step(priest);
 
-    // 祭司永远跟队伍走（不管剩多少血）：能转化就转化，没人可转化就吊在队长后面
-    // 10 格，站住了再给附近残血的队友回血。
-    // 祭司血量低于 50% 且还在清兵线：不转化、不往前凑，吊在队伍后面待着就行。
-    const bool priest_stay_back = (priest != nullptr && priest->Blood > 0 && priest->MaxBlood > 0 &&
-                                   priest->Blood * 100 < priest->MaxBlood * PRIEST_LOW_HP_PCT) &&
-                                  enemy_line_alive;
+    // 祭司血量低于 PRIEST_LOW_HP_PCT：不主动往前跟（只待在"队伍最后方"），但**转化照常**——
+    // 转化时由引擎带它走，不受这条限制。
+    const bool priest_low_hp = (priest != nullptr && priest->Blood > 0 && priest->MaxBlood > 0 &&
+                                priest->Blood * 100 < priest->MaxBlood * PRIEST_LOW_HP_PCT);
 
     if (priest && leader && leader != priest){
         attack_log(LOG_PRIEST_MODE, "祭司跟随队长，优先转化投石车");
@@ -4389,8 +4435,7 @@ void attack(){
                 }else if (yard_sn >= 0){
                     attack_log(LOG_YARD_WAIT, "看到武器场，但兵线没清空/箭塔还没被占住：暂不转化");
                 }
-                // 低血 + 还在清兵线：不转化敌方单位，只吊在队伍后面
-                if (convert_target == -1 && !priest_stay_back){
+                if (convert_target == -1){
                     for (const tagArmy& enemy : info.enemy_armies){
                         if (enemy.Blood <= 0) continue;
                         double dis = find_distance(priest->BlockDR, priest->BlockUR, enemy.BlockDR, enemy.BlockUR);
@@ -4418,6 +4463,14 @@ void attack(){
                 attack_log(LOG_PRIEST_CONVERT, "祭司转化: SN=" + QString::number(convert_target) +
                            "（" + cname + "）");
                 ai.HumanAction(priest->SN, convert_target);
+            }else if (priest_low_hp){
+                // 低血：不跟着队长往前，退到"队伍最后方"待着；转化照常（上面那条分支）。
+                int rx = -1, ry = -1;
+                if (priest_rear_point(priest, rx, ry) &&
+                    find_distance(priest->BlockDR, priest->BlockUR, rx, ry) > 2.5){
+                    ai.HumanMove(priest->SN, (rx + 0.5) * BLOCKSIDELENGTH,
+                                 (ry + 0.5) * BLOCKSIDELENGTH);
+                }
             }else{
                 double bx = 1.0, by = 0.0;
                 int fx = -1, fy = -1;
@@ -4434,8 +4487,7 @@ void attack(){
                 else        { bx = leader->BlockDR - aim_x; by = leader->BlockUR - aim_y; }
                 double blen = sqrt(bx * bx + by * by);
                 if (blen < 0.001){ bx = 1.0; by = 0.0; blen = 1.0; }
-                // 低血时再往后退一点（10 格），平时吊在队长后面 5 格
-                const int REAR = priest_stay_back ? PRIEST_REAR_LOW_HP : 5;
+                const int REAR = 5;      // 平时吊在队长后面 5 格
                 int hx = safe(leader->BlockDR + int(bx / blen * REAR + (bx >= 0 ? 0.5 : -0.5)));
                 int hy = safe(leader->BlockUR + int(by / blen * REAR + (by >= 0 ? 0.5 : -0.5)));
                 // 落点别扎进敌人堆里：离最近敌人太近就再往外推 6 格（"远一点的地方"）
@@ -4512,7 +4564,7 @@ void attack(){
         priest_guard();      // 血少 / 没有队长 -> 回家、躲塔、脱战回血那套
     }
 
-    if (!priest_fleeing && !priest_stay_back) priest_priority_convert(priest);
+    if (!priest_fleeing) priest_priority_convert(priest);
     maintain_priest_guard(priest, leader);
 
     // ===== 保卫祭司：祭司挨打了 -> 全队先把这个打他的人秒了（放最后，覆盖其它集火）=====
