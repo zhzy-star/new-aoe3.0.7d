@@ -1342,6 +1342,30 @@ static bool army_gathered(const tagArmy* leader, int& ax, int& ay){
     return near_cnt >= required;
 }
 
+// 大部队是不是攒在重心附近——只看参战兵，**不看队长跑没跑远**。
+// "集结区前进"用这个：队长被选成突击者出去探路时，不能因此把推进卡住。
+static bool army_massed(){
+    long long sx = 0, sy = 0;
+    int n = 0;
+    for (const tagArmy& army : info.armies){
+        if (army.Blood <= 0 || army.Sort == AT_PRIEST) continue;
+        if (army.Sort == AT_STONE_THROWER) continue;
+        sx += army.BlockDR; sy += army.BlockUR; n++;
+    }
+    if (n <= 0) return true;
+    const int mx = safe(int(sx / n + 0.5));
+    const int my = safe(int(sy / n + 0.5));
+    int near_cnt = 0;
+    for (const tagArmy& army : info.armies){
+        if (army.Blood <= 0 || army.Sort == AT_PRIEST) continue;
+        if (army.Sort == AT_STONE_THROWER) continue;
+        if (find_distance(army.BlockDR, army.BlockUR, mx, my) <= COHESION_R) near_cnt++;
+    }
+    int required = int(n * COHESION_RATIO + 0.5);
+    if (required < 1) required = 1;
+    return near_cnt >= required;
+}
+
 // ===== 行军：每个兵自己朝固定目标一步步走 =====
 // 目标 (ax, ay) 是固定的集结点/锚点：卡住只改"这一步往哪个方向绕"，绝不改目标。
 // 到位阈值 1 格；卡住判定 = blockDR/blockUR 连续 MOVE_STUCK_LIMIT 帧没变。
@@ -3743,7 +3767,7 @@ void army_prepare(){
             for (int i = 0; i < 5; i++){
                 if (stock_ok[i] >= STOCK_MAX[i]){count++;}
             }
-            if (count >= 3){
+            if (count >= 2){
                 stock_advance = 1;
                 attack_log(LOG_STOCK, "仓库科技达标，转入主动进攻阶段");
             }
@@ -3986,7 +4010,7 @@ void attack(){
     // ② 集结区前进（开环）：挪一格集结点 -> 全队各走自己的落点。
     // 这里不 return：后面的 run_skirmisher 还要照常驱动探针，别把它一起吞掉。
     if (assault_started && attack_phase == AP_ADVANCE &&
-        !enemy_line_alive && !enemy_incoming && gathered &&
+        !enemy_line_alive && !enemy_incoming && army_massed() &&
         leader != nullptr && rally_x >= 0 &&
         army_in_position(rally_x, rally_y, true)){
         if (rally_advance_frame < 0){
