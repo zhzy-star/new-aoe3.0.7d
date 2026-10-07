@@ -3908,9 +3908,9 @@ void attack(){
         if (choose_rally_point()){
             rally_advance_frame = -1;
             probe_line_clear = false;       // 换了目标/集结线：兵线是否清空要重新由探针确认
-            skirmisher_sn = -1;             // 探针重新待命，按新目标出去探
-            skirmisher_done = false;
-            skirmisher_retreating = false;
+            // 注意：这里**不再清空突击者**（原来会把 skirmisher_sn/done/retreating 全重置）。
+            // 只要锁到的目标还在动（比如锁的是敌方部队，它每挪一格都会走到这儿），一重置就会
+            // "下一帧重新选突击者 -> 它正在交战 -> 当帧判已退回原位"，日志里那串三连就是这么来的。
             attack_log_now("最终目标换成武器场：集结点重新基准，全队改到新集结线");
         }
     }
