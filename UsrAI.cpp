@@ -2169,8 +2169,8 @@ static bool gather_open_loop(){
                    QString::number(gatherers) + " 人，在路上 " + QString::number(moving_count) + "）");
     }
 
-    // 预备集结区集齐 + 仓库科技升完（= 可以进攻）才切第二段；否则就在预备区待命。
-    if (near_count >= required && stock_advance){
+    // 预备集结区集齐就切第二段（不再等仓库科技）：待命线 -> 进攻线，开始推进/进攻。
+    if (near_count >= required){
         assault_started = true;
         last_pct = -1;
         // 待命线 -> 进攻线：按 RALLY_BACKOFF 重算一次集结点，全队从这里开始往前压。
@@ -4012,8 +4012,7 @@ void attack(){
     // 兵线清空后的"集结区前进"改成开环：由下面的进攻状态机统一处理（要求 3）。
 
     // 集结等太久（很可能路被堵住、或者集结点在河对岸）：放弃原地集结，按现状推进，别死等。
-    // 注意：还在等仓库科技（!stock_advance）时不算"卡住"——那是故意在预备集结区待命。
-    if (rally_waiting && stock_advance){
+    if (rally_waiting){
         if (rally_begin_frame < 0){
             rally_begin_frame = info.GameFrame;
         }else if ((info.GameFrame - rally_begin_frame) * TimePerFrame > RALLY_WAIT_MS){
@@ -4443,8 +4442,6 @@ void attack(){
     }
 
     if (in_battle) return;     // 打起来了就只打仗，不再走拆家/护卫/探路
-
-    if (!stock_advance) return;
 
     // ===== 只剩敌建筑：猛推硬拆（和后撤/勾引分开）=====
     // 没有活着的敌兵、只差建筑时：立刻把兵力摊开，同时打各座箭塔（箭塔优先，其余建筑其次），
